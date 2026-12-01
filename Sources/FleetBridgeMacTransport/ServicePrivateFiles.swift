@@ -19,7 +19,7 @@ public enum ServicePrivateFiles {
             if errno==ENOENT {return nil};throw error()
         }
         try prepareDirectory(url.deletingLastPathComponent())
-        let fd=Darwin.open(url.path,O_RDONLY|O_NOFOLLOW)
+        let fd=Darwin.open(url.path,O_RDONLY|O_NOFOLLOW|O_CLOEXEC)
         if fd<0 {if errno==ENOENT {return nil};throw error()}
         let file=FileHandle(fileDescriptor:fd,closeOnDealloc:true);defer {try? file.close()}
         var info=stat();guard fstat(fd,&info)==0 else {throw error()};try check(info)
@@ -39,7 +39,7 @@ public enum ServicePrivateFiles {
         defer {try? file.close();try? FileManager.default.removeItem(at:temporary)}
         try file.write(contentsOf:data);guard fsync(fd)==0 else {throw error()};try file.close()
         guard Darwin.rename(temporary.path,url.path)==0 else {throw error()}
-        let parent=Darwin.open(directory.path,O_RDONLY|O_NOFOLLOW|O_DIRECTORY)
+        let parent=Darwin.open(directory.path,O_RDONLY|O_NOFOLLOW|O_CLOEXEC|O_DIRECTORY)
         if parent>=0 {_ = fsync(parent);_ = Darwin.close(parent)}
     }
     public static func randomToken()throws->String {
@@ -57,7 +57,7 @@ public final class ServiceInstanceLock {
     private var descriptor:Int32 = -1
     public init(directory:URL)throws {
         try ServicePrivateFiles.prepareDirectory(directory)
-        let fd=Darwin.open(directory.appendingPathComponent("instance.lock").path,O_RDWR|O_CREAT|O_NOFOLLOW,0o600)
+        let fd=Darwin.open(directory.appendingPathComponent("instance.lock").path,O_RDWR|O_CREAT|O_NOFOLLOW|O_CLOEXEC,0o600)
         guard fd>=0 else {throw FleetBridgeError.unavailable}
         do {
             var info=stat();guard fstat(fd,&info)==0 else {throw FleetBridgeError.unavailable};try ServicePrivateFiles.check(info)

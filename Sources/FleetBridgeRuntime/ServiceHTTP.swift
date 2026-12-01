@@ -64,7 +64,8 @@ public enum ServiceInterface:Sendable {case mobile,admin}
     private let interface:ServiceInterface
     private let token:String
     private let startedAt=Date()
-    public var statusProvider:(()->ServiceStatus)?
+    public var statusProvider:(()->ServiceStatus?)?
+    public var onMigration:((ServiceMigrationRequest)throws->Void)?
     public init(engine:AgentStateEngine,interface:ServiceInterface,token:String) {self.engine=engine;self.interface=interface;self.token=token}
     public func respond(to request:ServiceHTTPRequest,at now:Date=Date())->ServiceHTTPResult {
         guard authorized(request) else {return reply(401,"Unauthorized")}
@@ -86,6 +87,11 @@ public enum ServiceInterface:Sendable {case mobile,admin}
                     return reply(200,"OK",try JSONEncoder().encode(status))
                 }
                 if ["GET","HEAD"].contains(request.method),request.path=="/v1/state" {return reply(200,"OK",try JSONEncoder().encode(engine.snapshot))}
+                if request.method=="POST",request.path=="/v1/migration" {
+                    guard let onMigration else {throw FleetBridgeError.unavailable}
+                    try onMigration(JSONDecoder().decode(ServiceMigrationRequest.self,from:request.body))
+                    return reply(200,"OK",try JSONEncoder().encode(engine.snapshot))
+                }
                 if request.method=="POST",request.path=="/v1/configuration" {
                     let change=try JSONDecoder().decode(ServiceConfigurationChange.self,from:request.body)
                     try engine.updateConfiguration(change.configuration,expectedRevision:change.expectedRevision)

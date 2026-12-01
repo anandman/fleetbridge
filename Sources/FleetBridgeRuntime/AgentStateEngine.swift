@@ -25,12 +25,23 @@ public enum AgentControlOrigin {case mobile,local(AgentView)}
         next.completions.ingest(completionRows,connectedHostIDs:Array(connected),at:now)
         try commit(next)
     }
+    public func migrate(_ imported:FleetBridgeState,id:UUID,sourceDigest:String,at now:Date=Date())throws {
+        if let receipt=state.migration {
+            guard receipt.id==id,receipt.sourceDigest==sourceDigest else {throw FleetBridgeError.conflict};return
+        }
+        guard imported.version==1,imported.configuration.isValid,imported.migration==nil else {throw FleetBridgeError.invalid}
+        var next=imported;next.migration=ServiceMigrationReceipt(id:id,sourceDigest:sourceDigest,appliedAt:now)
+        try commit(next);epoch=UUID();versions.removeAll();applied.removeAll()
+    }
+    private func seal(_ next:inout FleetBridgeState,at now:Date=Date()) {
+        if next.migration==nil {next.migration=ServiceMigrationReceipt(id:UUID(),sourceDigest:"initialized",appliedAt:now)}
+    }
     public func updateConfiguration(_ configuration:FleetBridgeConfiguration,expectedRevision:UUID)throws {
         guard expectedRevision==state.configuration.revision else {throw FleetBridgeError.conflict}
         var next=state;var config=configuration
         config.fleetViewID=state.configuration.fleetViewID;config.publishing.publisherID=state.configuration.publishing.publisherID
         config.ensureFleetView();guard config.isValid else {throw FleetBridgeError.invalid}
-        config.revision=UUID();next.configuration=config
+        config.revision=UUID();next.configuration=config;seal(&next)
         try commit(next);epoch=UUID();versions.removeAll();applied.removeAll()
     }
     public func rows(for view:AgentView?=nil,at now:Date=Date())->[SessionRow] {snapshot.rows(for:view,at:now)}
@@ -100,7 +111,7 @@ public enum AgentControlOrigin {case mobile,local(AgentView)}
                 }
             }
         }
-        try commit(next)
+        seal(&next,at:now);try commit(next)
         for row in targets {invalidate(row.id)}
         if applied.count>=2048 {applied.removeAll()}
         applied[command.id]=(command,view,now)

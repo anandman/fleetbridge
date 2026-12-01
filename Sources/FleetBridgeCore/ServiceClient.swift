@@ -20,6 +20,9 @@ public final class FleetBridgeClient:@unchecked Sendable {
         return value
     }
     public func snapshot()async throws->FleetBridgeSnapshot {try decodeSnapshot(await request("v1/state"))}
+    public func migrate(_ transfer:ServiceMigrationRequest)async throws->FleetBridgeSnapshot {
+        try decodeSnapshot(await request("v1/migration",body:JSONEncoder().encode(transfer)))
+    }
     public func configure(_ next:FleetBridgeConfiguration,expectedRevision:UUID)async throws->FleetBridgeSnapshot {
         let body=try JSONEncoder().encode(ServiceConfigurationChange(configuration:next,expectedRevision:expectedRevision))
         return try decodeSnapshot(await request("v1/configuration",body:body))

@@ -41,7 +41,11 @@ import FleetBridgeMacTransport
     public func start()async throws {
         try store.save(engine.state)
         let router=ServiceRouter(engine:engine,interface:.admin,token:adminToken)
-        router.statusProvider={ [self] in status }
+        router.statusProvider={ [weak self] in self?.status }
+        router.onMigration={ [weak self] request in
+            guard let self else {throw FleetBridgeError.unavailable}
+            try ServiceMigration.apply(request,directory:self.directory,engine:self.engine,credentials:self.credentials)
+        }
         let server=try ServiceHTTPServer(maximumBodyBytes:1024*1024) { [weak self] request in
             guard let self else {return ServiceHTTPResult(status:503,message:"Unavailable")}
             return await self.adminRequest(request,router:router)
@@ -64,10 +68,11 @@ import FleetBridgeMacTransport
     private func adminRequest(_ request:ServiceHTTPRequest,router:ServiceRouter)async->ServiceHTTPResult {
         guard !shuttingDown else {return ServiceHTTPResult(status:503,message:"Unavailable")}
         let reply=router.respond(to:request)
-        if reply.status==200,request.method=="POST",request.path=="/v1/configuration" {
+        if reply.status==200,request.method=="POST",["/v1/configuration","/v1/migration"].contains(request.path) {
             do {
                 try await synchronizeMobile(createIfMissing:true)
                 try saveRegistry()
+                if request.path=="/v1/migration" {try? FileManager.default.removeItem(at:directory.appendingPathComponent("bootstrap.json"))}
                 return ServiceHTTPResult(status:200,message:"OK",body:try JSONEncoder().encode(engine.snapshot))
             } catch {connectionProblem="Private publishing could not be started";return ServiceHTTPResult(status:503,message:"Settings Saved; Publishing Unavailable")}
         }

@@ -182,6 +182,31 @@ print(json.dumps({'schemaVersion':1,'host':{'id':'machine','name':'Fixture Mac',
         self.assertEqual(source["sharedSources"]["music"]["title"], "Fixture song")
         self.assertEqual(source["sharedSources"]["calendar"]["events"][0]["title"], "Fixture event")
 
+    def test_handoff_retries_after_acknowledgement_without_overwriting_new_state(self):
+        self.start()
+        _, snapshot = self.request(self.registry["adminPort"], "/v1/state", self.registry["adminToken"])
+        source = snapshot["state"]
+        transfer_id = str(uuid.uuid4())
+        digest = "a" * 64
+        bootstrap = {"id": transfer_id, "sourceDigest": digest, "state": source, "mobileToken": self.mobile}
+        path = self.profile / "bootstrap.json"
+        path.write_text(json.dumps(bootstrap))
+        path.chmod(0o600)
+        request = {"id": transfer_id, "sourceDigest": digest}
+        status, imported = self.request(self.registry["adminPort"], "/v1/migration", self.registry["adminToken"], request)
+        self.assertEqual(status, 200)
+        self.assertFalse(path.exists())
+        self.assertEqual(imported["state"]["configuration"]["publishing"]["publisherID"], source["configuration"]["publishing"]["publisherID"])
+        config = imported["state"]["configuration"]
+        config["views"][0]["name"] = "Independent name"
+        status, _ = self.request(self.registry["adminPort"], "/v1/configuration", self.registry["adminToken"],
+                                 {"expectedRevision": config["revision"], "configuration": config})
+        self.assertEqual(status, 200)
+        status, retried = self.request(self.registry["adminPort"], "/v1/migration", self.registry["adminToken"], request)
+        self.assertEqual(status, 200)
+        self.assertEqual(retried["state"]["configuration"]["views"][0]["name"], "Independent name")
+        self.assertEqual(self.feed()[0], 200)
+
     def test_second_process_cannot_take_over_the_same_profile(self):
         self.start()
         identity = self.registry["instanceID"]
