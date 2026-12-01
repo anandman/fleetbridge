@@ -23,10 +23,11 @@ public struct ServiceArtifactManifest:Codable,Equatable,Sendable {
 public struct ServiceArtifact:Sendable {
     public let directory:URL
     public let manifest:ServiceArtifactManifest
-    public var runtime:URL {directory.appendingPathComponent("fleetbridge")}
+    private let runtimeOverride:URL?
+    public var runtime:URL {runtimeOverride ?? directory.appendingPathComponent("fleetbridge")}
     public var collector:URL {directory.appendingPathComponent("wokintosh_agent.py")}
-    public init(directory:URL)throws {
-        self.directory=directory
+    public init(directory:URL,runtime:URL?=nil)throws {
+        self.directory=directory;runtimeOverride=runtime
         let data=try Self.read(directory.appendingPathComponent("manifest.json"),limit:16384)
         manifest=try JSONDecoder().decode(ServiceArtifactManifest.self,from:data)
         guard manifest.isValid else {throw FleetBridgeError.invalid}

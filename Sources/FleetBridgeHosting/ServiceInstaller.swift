@@ -105,7 +105,8 @@ import FleetBridgeMacTransport
             try ServicePrivateFiles.prepareDirectory(staging)
             defer {try? FileManager.default.removeItem(at:staging)}
             for (name,limit) in [("fleetbridge",64*1024*1024),("wokintosh_agent.py",8*1024*1024),("manifest.json",16384)] {
-                try ServicePrivateFiles.write(ServiceArtifact.read(bundled.directory.appendingPathComponent(name),limit:limit),to:staging.appendingPathComponent(name),maximumBytes:limit)
+                let source=name=="fleetbridge" ? bundled.runtime : bundled.directory.appendingPathComponent(name)
+                try ServicePrivateFiles.write(ServiceArtifact.read(source,limit:limit),to:staging.appendingPathComponent(name),maximumBytes:limit)
             }
             guard chmod(staging.appendingPathComponent("fleetbridge").path,0o700)==0 else {throw FleetBridgeError.unavailable}
             try ServiceArtifact(directory:staging).validate(signature:verifySignature)

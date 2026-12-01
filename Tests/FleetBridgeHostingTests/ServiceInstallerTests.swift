@@ -41,6 +41,16 @@ import FleetBridgeMacTransport
         let object=try XCTUnwrap(PropertyListSerialization.propertyList(from:plist,format:nil) as? [String:Any])
         XCTAssertEqual(object["KeepAlive"] as? Bool,true);XCTAssertEqual(object["RunAtLoad"] as? Bool,true)
     }
+    func testInstallsFromSeparateBundleCodeAndResources()async throws {
+        let root=try root(),launcher=Launcher(),resources=try artifact(root)
+        let helper=root.appendingPathComponent("Helpers/fleetbridge")
+        try FileManager.default.createDirectory(at:helper.deletingLastPathComponent(),withIntermediateDirectories:true)
+        try FileManager.default.moveItem(at:resources.runtime,to:helper)
+        let bundle=try ServiceArtifact(directory:resources.directory,runtime:helper)
+        let installed=try await installer(root,launcher:launcher).ensureInstalled(bundle)
+        XCTAssertEqual(try Data(contentsOf:installed.runtime),try Data(contentsOf:helper))
+        XCTAssertEqual(try Data(contentsOf:installed.collector),try Data(contentsOf:resources.collector))
+    }
     func testRejectsCorruptBytesSignatureAndIncompatibleProtocolBeforeStopping()async throws {
         let root=try root(),launcher=Launcher(),artifact=try artifact(root)
         let installer=installer(root,launcher:launcher,verify:{_ in throw FleetBridgeError.invalid})
