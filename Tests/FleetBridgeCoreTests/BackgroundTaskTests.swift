@@ -51,6 +51,20 @@ final class BackgroundTaskTests:XCTestCase {
         XCTAssertEqual(source.resolvingBackground(at:now.addingTimeInterval(1801)).state,.unknown)
         XCTAssertEqual(session(tasks:[task(status:.unknown)]).resolvingBackground(at:now).state,.unknown)
     }
+    func testVerifiedTerminalForegroundUsesObservationTimeWithoutMovingReceipts() throws {
+        let data = Data("""
+        {"id":"session","provider":"claude","title":"Example","project":"example","state":"working",
+         "updatedAt":1799997600,"background":{"version":1,"foregroundState":"working",
+         "foregroundUpdatedAt":1799997600,"foregroundObservedAt":1800000000,"tasks":[]}}
+        """.utf8)
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .secondsSince1970
+        let value = try decoder.decode(AgentSession.self, from: data)
+        let live = value.resolvingBackground(at: now)
+        XCTAssertEqual(live.state, .working)
+        XCTAssertEqual(live.updatedAt, now.addingTimeInterval(-2400))
+        XCTAssertEqual(value.resolvingBackground(at: now.addingTimeInterval(1801)).state, .unknown)
+    }
     func testMonitorVisibleBelowWorkingWithInactiveRowsHidden() {
         let work=row(session(tasks:[task()] ).resolvingBackground(at:now))
         var monitor=row(session(tasks:[task(kind:"monitor")]).resolvingBackground(at:now));monitor.session.id="monitor"

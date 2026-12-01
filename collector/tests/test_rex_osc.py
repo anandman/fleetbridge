@@ -1,0 +1,297 @@
+import importlib.util
+import json
+import os
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from unittest.mock import patch
+
+spec = importlib.util.spec_from_file_location('agent_rex', Path(__file__).parents[1] / 'wokintosh_agent.py')
+agent = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(agent)
+
+NOW = datetime(2026, 12, 1, 20, tzinfo=timezone.utc)
+CLAUDE = '12345678-1234-4234-8234-123456789001'
+CODEX = '12345678-1234-4234-8234-123456789002'
+AGY = '12345678-1234-4234-8234-123456789003'
+OTHER = '12345678-1234-4234-8234-123456789004'
+SID = 'session:12345678-1234-4234-8234-123456789005'
+BLOCK = 'block:12345678-1234-4234-8234-123456789006'
+DOMAIN = 'linux:test-domain'
+PID = 2020
+
+
+def at(delta=0):
+    return agent.stamp(NOW + timedelta(seconds=delta))
+
+
+def status(state, *, app='claude-code', identity=None, pid=PID, delta=-1, **extra):
+    value = {'app': app, 'state': state, 'updated_at': at(delta),
+             'owner': {'pid': pid}, 'msg': 'NEVER EXPORT THIS', **extra}
+    if identity is not None:
+        value['id'] = identity
+    return value
+
+
+class RexTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.home = Path(temporary.name)
+        self.state = self.home / 'state'
+        self.state.mkdir(mode=0o700)
+        self.enable = self.state / 'rex-osc-7501'
+        self.enable.write_text('enabled\n')
+        self.enable.chmod(0o600)
+        self.records = []
+        self.foreground = PID
+        self.available = True
+        self.proc = ('100', DOMAIN)
+        self.block = BLOCK
+        self.addCleanup(patch.stopall)
+
+    def start_fixture(self):
+        patch.object(agent, 'rex_json', create=True, side_effect=self.rex_json).start()
+        patch.object(agent, 'claude_process_identity', side_effect=lambda *args: self.proc).start()
+        patch.object(agent, 'linux_process_started_at', create=True, return_value=NOW-timedelta(hours=3)).start()
+        patch.object(agent.platform, 'system', return_value='Linux').start()
+
+    def rex_json(self, command, deadline):
+        if not self.available:
+            return None
+        if command == ['ls', '--json']:
+            return {'sessions': [{'session_id': SID}]}
+        if command == ['block', 'ls', '-s', SID, '--json']:
+            return {'blocks': [{'block_id': self.block, 'creator_name': 'com.superlogical.terminal'}]}
+        if command == ['block', 'call', '-b', BLOCK, 'program_status']:
+            return {'records': self.records}
+        if command == ['block', 'call', '-b', BLOCK, 'process']:
+            return {'foreground': {'pid': self.foreground, 'user_id': os.getuid()}, 'ancestors': []}
+        self.fail(f'unexpected Rex call: {command}')
+
+    def hook(self, provider, identity, event='Stop', seconds=-10, **fields):
+        agent.ingest_hook(provider, {'session_id': identity, 'hook_event_name': event,
+                                     'cwd': '/fixture/same-project', **fields},
+                          self.home, self.state, NOW + timedelta(seconds=seconds))
+
+    def claude_registry(self, identity):
+        path = self.home / '.claude' / 'sessions' / f'{PID}.json'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({'sessionId': identity, 'pid': PID, 'kind': 'interactive',
+                                    'procStart': '100', 'pidDomain': DOMAIN}))
+
+    def snapshot(self, second=0):
+        result = agent.make_snapshot(self.home, self.state, NOW + timedelta(seconds=second))
+        self.assertEqual(result['schemaVersion'], 1)
+        self.assertNotIn('NEVER EXPORT THIS', json.dumps(result))
+        self.assertNotIn(BLOCK, json.dumps(result))
+        return {row['id']: row for row in result['sessions']}
+
+    def test_rex_matches_claude_by_live_identity_and_respects_fallback(self):
+        self.hook('claude', CLAUDE)
+        self.hook('claude', OTHER)
+        self.claude_registry(CLAUDE)
+        self.records = [status('blocked', kind='permission')]
+        self.start_fixture()
+        rows = self.snapshot()
+        self.assertEqual(rows[CLAUDE]['state'], 'needsAttention')
+        self.assertEqual(rows[CLAUDE]['activity'], 'Needs permission')
+        self.assertEqual(rows[CLAUDE]['updatedAt'], at(-1))
+        self.assertEqual(rows[OTHER]['state'], 'finished')
+        self.proc = ('101', DOMAIN)  # PID was reused.
+        self.assertEqual(self.snapshot()[CLAUDE]['state'], 'finished')
+        self.proc = ('100', DOMAIN)
+        self.available = False
+        self.assertEqual(self.snapshot()[CLAUDE]['state'], 'finished')
+
+    def test_named_records_stay_on_parent_and_use_provider_helper_classification(self):
+        self.hook('claude', CLAUDE, seconds=-40)
+        self.hook('claude', OTHER, seconds=-30)
+        self.hook('claude', CLAUDE, 'SubagentStart', -8, agent_id='fixture-helper')
+        self.claude_registry(CLAUDE)
+        self.records = [status('done'), status('blocked', identity='fixture-helper', kind='question'),
+                        status('working', identity='build/chunk', title='NEVER EXPORT THIS'),
+                        status('working', identity='elsewhere', pid=999)]
+        self.start_fixture()
+        rows = self.snapshot()
+        parent = rows[CLAUDE]
+        self.assertEqual(parent['state'], 'needsAttention')
+        self.assertFalse(rows[OTHER]['isHelper'])
+        tasks = {task['id']: task for task in parent['background']['tasks']}
+        self.assertEqual(tasks['fixture-helper']['kind'], 'subagent')
+        self.assertEqual(tasks['fixture-helper']['status'], 'needsAttention')
+        self.assertEqual(len(tasks), 2)
+        self.assertEqual({task['kind'] for task in tasks.values()}, {'subagent', 'other'})
+        self.assertTrue(all('elsewhere' not in task['label'] for task in tasks.values()))
+        self.records = [status('done')]
+        self.assertFalse(any(task['kind'] == 'other' for task in
+                             self.snapshot()[CLAUDE].get('background', {}).get('tasks', [])))
+
+    def test_old_or_unowned_record_cannot_override_hooks(self):
+        self.hook('claude', CLAUDE, 'PermissionRequest')
+        self.claude_registry(CLAUDE)
+        self.start_fixture()
+        for record, foreground in [
+                (status('working', delta=-30), PID),
+                (status('done', delta=60), PID),
+                (status('done'), 345),
+                (status('done', app='not-the-provider'), PID)]:
+            self.records, self.foreground = [record], foreground
+            self.assertEqual(self.snapshot()[CLAUDE]['state'], 'needsAttention')
+
+    def test_no_implicit_polls_when_pilot_disabled(self):
+        self.hook('claude', CLAUDE)
+        self.claude_registry(CLAUDE)
+        self.start_fixture()
+        with patch.object(agent, 'rex_json', create=True, side_effect=AssertionError('Rex should be off')):
+            self.enable.unlink()
+            self.assertEqual(self.snapshot()[CLAUDE]['state'], 'finished')
+
+    def test_codex_uses_exact_hook_process_binding_and_rejects_conflict(self):
+        self.start_fixture()
+        self.records = [status('working', app='codex')]
+        with patch.object(agent, 'rex_hook_binding', create=True, return_value={'block': BLOCK, 'pid': PID,
+                              'start': '100', 'domain': DOMAIN}):
+            self.hook('codex', CODEX, 'SessionStart', seconds=-20)
+        self.assertEqual(self.snapshot()[CODEX]['state'], 'working')
+        with patch.object(agent, 'rex_hook_binding', create=True, return_value={'block': BLOCK, 'pid': PID,
+                              'start': '100', 'domain': DOMAIN}):
+            self.hook('codex', OTHER, 'SessionStart', seconds=-15)
+        rows = self.snapshot()
+        self.assertNotEqual(rows[CODEX]['state'], 'working')
+        self.assertNotEqual(rows[OTHER]['state'], 'working')
+
+    def test_codex_thread_switch_cannot_reuse_previous_thread_status(self):
+        self.start_fixture()
+        self.hook('codex', OTHER, 'SessionStart', seconds=-40)
+        binding = {'block': BLOCK, 'pid': PID, 'start': '100', 'domain': DOMAIN}
+        with patch.object(agent, 'rex_hook_binding', return_value=binding):
+            self.hook('codex', CODEX, 'SessionStart', seconds=-20)
+            self.hook('codex', CODEX, 'SessionEnd', seconds=-6)
+            self.hook('codex', OTHER, 'SessionStart', seconds=-5)
+        self.records = [status('blocked', app='codex', delta=-10)]
+        self.assertNotEqual(self.snapshot()[OTHER]['state'], 'needsAttention')
+        self.records = [status('blocked', app='codex', delta=-3)]
+        self.assertEqual(self.snapshot(1)[OTHER]['state'], 'needsAttention')
+
+    def test_working_done_cycle_can_complete_again_without_new_hook(self):
+        self.hook('claude', CLAUDE, seconds=-40)
+        self.claude_registry(CLAUDE)
+        self.start_fixture()
+        self.records = [status('done', delta=-10)]
+        self.assertEqual(self.snapshot()[CLAUDE]['updatedAt'], at(-40))
+        self.records = [status('working', delta=1)]
+        self.assertEqual(self.snapshot(2)[CLAUDE]['state'], 'working')
+        self.records = [status('done', delta=3)]
+        self.assertEqual(self.snapshot(4)[CLAUDE]['updatedAt'], at(3))
+        self.assertEqual(self.snapshot(5)[CLAUDE]['updatedAt'], at(3))
+
+    def test_observed_child_completes_without_losing_run_identity(self):
+        self.hook('claude', CLAUDE, seconds=-40)
+        self.claude_registry(CLAUDE)
+        self.start_fixture()
+        self.records = [status('done'), status('working', identity='build/chunk')]
+        first = self.snapshot()[CLAUDE]
+        self.assertEqual(first['state'], 'working')
+        self.records[1] = status('blocked', identity='build/chunk', delta=1)
+        blocked = self.snapshot(2)[CLAUDE]
+        self.assertEqual(blocked['state'], 'needsAttention')
+        self.assertEqual(first['background']['tasks'][0]['startedAt'],
+                         blocked['background']['tasks'][0]['startedAt'])
+        self.records[1] = status('done', identity='build/chunk', delta=3)
+        done = self.snapshot(4)[CLAUDE]
+        self.assertEqual(done['background']['tasks'][0]['status'], 'completed')
+        self.assertEqual(done['state'], 'finished')
+        self.assertEqual(done['updatedAt'], at(3))
+
+    def test_rebinding_claude_requires_a_new_terminal_report(self):
+        self.hook('claude', CLAUDE, seconds=-50)
+        self.hook('claude', OTHER, seconds=-40)
+        self.claude_registry(CLAUDE)
+        self.start_fixture()
+        self.records = [status('blocked')]
+        self.assertEqual(self.snapshot()[CLAUDE]['state'], 'needsAttention')
+        self.claude_registry(OTHER)
+        self.assertEqual(self.snapshot(2)[OTHER]['state'], 'finished')
+        self.records = [status('working', delta=3)]
+        self.assertEqual(self.snapshot(4)[OTHER]['state'], 'working')
+
+    def test_idle_reports_do_not_clear_unread_completion(self):
+        self.hook('claude', CLAUDE, seconds=-40)
+        self.claude_registry(CLAUDE)
+        self.start_fixture()
+        self.records = [status('idle')]
+        first = self.snapshot()[CLAUDE]
+        self.assertEqual((first['state'], first['updatedAt']), ('finished', at(-40)))
+        self.records = [status('working', delta=1)]
+        self.snapshot(2)
+        self.records = [status('done', delta=3)]
+        self.snapshot(4)
+        self.records = [status('idle', delta=5)]
+        for second in (6, 7):
+            row = self.snapshot(second)[CLAUDE]
+            self.assertEqual((row['state'], row['updatedAt']), ('finished', at(3)))
+
+    def test_live_work_can_refresh_older_same_state_observation(self):
+        self.hook('claude', CLAUDE, 'UserPromptSubmit', seconds=-2100)
+        self.claude_registry(CLAUDE)
+        self.start_fixture()
+        self.records = [status('working', delta=-2200)]
+        row = self.snapshot()[CLAUDE]
+        self.assertEqual((row['state'], row['updatedAt']), ('working', at(-2100)))
+
+    def test_failed_history_write_preserves_the_provider_snapshot(self):
+        self.hook('claude', CLAUDE)
+        self.claude_registry(CLAUDE)
+        self.start_fixture()
+        self.records = [status('working')]
+        with patch.object(agent, 'provider_atomic_json', side_effect=OSError('disk full')):
+            row = self.snapshot()[CLAUDE]
+        self.assertEqual((row['state'], row['updatedAt']), ('finished', at(-10)))
+
+    def test_antigravity_discovery_mtime_does_not_override_live_osc(self):
+        path = self.home / '.gemini' / 'antigravity-cli' / 'brain' / AGY / '.system_generated/logs/transcript.jsonl'
+        path.parent.mkdir(parents=True)
+        path.touch()
+        os.utime(path, (NOW.timestamp(), NOW.timestamp()))
+        self.records = [status('blocked', app='antigravity', kind='auth')]
+        self.start_fixture()
+        with patch.object(agent, 'rex_antigravity_sessions', create=True, return_value={AGY}):
+            row = self.snapshot()[AGY]
+        self.assertEqual(row['state'], 'needsAttention')
+        self.assertEqual(row['activity'], 'Sign-in needed')
+
+    def test_done_from_two_sources_keeps_the_existing_completion_time(self):
+        self.hook('claude', CLAUDE, seconds=-30)
+        self.claude_registry(CLAUDE)
+        self.records = [status('done')]
+        self.start_fixture()
+        row = self.snapshot()[CLAUDE]
+        self.assertEqual(row['state'], 'finished')
+        self.assertEqual(row['updatedAt'], at(-30))
+
+    def test_live_foreground_time_is_kept_separate_from_lifecycle_time(self):
+        self.hook('claude', CLAUDE, seconds=-3600)
+        self.claude_registry(CLAUDE)
+        self.records = [status('working', delta=-2400),
+                        status('working', identity='build/chunk', delta=-2500)]
+        self.start_fixture()
+        row = self.snapshot()[CLAUDE]
+        self.assertEqual(row['state'], 'working')
+        self.assertEqual(row['updatedAt'], at(-2400))
+        self.assertEqual(row['background']['foregroundObservedAt'], at())
+        self.assertEqual(row['background']['tasks'][0]['observedAt'], at())
+
+    def test_root_work_is_live_without_a_heartbeat(self):
+        self.hook('claude', CLAUDE, seconds=-3600)
+        self.claude_registry(CLAUDE)
+        self.records = [status('working', delta=-2400)]
+        self.start_fixture()
+        rows = self.snapshot()
+        self.assertEqual(rows[CLAUDE]['state'], 'working')
+        self.assertEqual(rows[CLAUDE]['updatedAt'], at(-2400))
+
+
+if __name__ == '__main__':
+    unittest.main()

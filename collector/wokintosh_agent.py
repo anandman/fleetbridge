@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import selectors
 import shlex
 import shutil
 import socket
@@ -29,7 +30,7 @@ from datetime import datetime, timezone, timedelta
 from contextlib import contextmanager
 from urllib.parse import urlsplit, parse_qsl, unquote
 
-COLLECTOR_VERSION = '2.1.2'
+COLLECTOR_VERSION = '2.1.3'
 MAX_COLLECTOR_BYTES = 1024 * 1024
 
 MAX_LOG_BYTES = 2 * 1024 * 1024
@@ -825,6 +826,397 @@ def live_claude_bridge_links(home, session_ids):
                 os.close(fd)
 
 
+# Rex is one transport for OSC 7501. Keep pane IDs and process identities
+# private, and combine only structured status with existing provider sessions.
+REX_APPS = {'claude-code': 'claude', 'codex': 'codex', 'antigravity': 'antigravity', 'opencode': 'opencode'}
+OSC_STATUS = {
+    'idle': ('idle', 'Waiting for a task', 'ended'),
+    'working': ('working', 'Working', 'running'),
+    'done': ('finished', 'Turn completed', 'completed'),
+    'blocked': ('needsAttention', 'Needs input', 'needsAttention'),
+    'error': ('needsAttention', 'Agent error', 'needsAttention'),
+}
+
+
+def rex_osc_enabled(state_dir):
+    marker = state_dir / 'rex-osc-7501'
+    try:
+        info = marker.lstat()
+        return (platform.system() == 'Linux' and not state_dir.is_symlink() and
+                info.st_uid == os.getuid() and info.st_mode & 0o077 == 0 and
+                bounded_text(marker, 16) == 'enabled\n')
+    except OSError:
+        return False
+
+
+def rex_object_id(value, kind):
+    if isinstance(value, str) and value.startswith(kind + ':') and canonical_thread_id(value[len(kind)+1:]):
+        return value
+    return None
+
+
+def rex_pid(value):
+    return value if type(value) is int and 1 < value <= 2147483647 else None
+
+
+def rex_json(command, deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return None
+    # A collector always observes the local server. Never inherit a different
+    # server or pane from the caller, or start a missing Rex instance.
+    env = {key: value for key, value in os.environ.items() if not key.startswith('REX_')}
+    try:
+        with subprocess.Popen(['rex', '--autostart=false', '--timeout=400ms', *command],
+                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, env=env) as process:
+            try:
+                with selectors.DefaultSelector() as selector:
+                    selector.register(process.stdout, selectors.EVENT_READ)
+                    output = bytearray()
+                    while selector.select(max(0, deadline - time.monotonic())):
+                        chunk = os.read(process.stdout.fileno(), 16384)
+                        if not chunk:
+                            if process.wait(timeout=max(0, deadline - time.monotonic())) == 0:
+                                value = json.loads(output)
+                                return value if isinstance(value, dict) else None
+                            return None
+                        output.extend(chunk)
+                        if len(output) > 1024 * 1024 or time.monotonic() >= deadline:
+                            break
+            finally:
+                if process.poll() is None:
+                    process.kill()
+    except (OSError, ValueError, subprocess.TimeoutExpired, RecursionError):
+        pass
+    return None
+
+
+def linux_process_started_at(start):
+    try:
+        boot = time.time() - time.clock_gettime(time.CLOCK_BOOTTIME)
+        return datetime.fromtimestamp(boot + int(start) / os.sysconf('SC_CLK_TCK'), timezone.utc)
+    except (AttributeError, ValueError, OSError, OverflowError):
+        return None
+
+
+def rex_binding(value):
+    if not isinstance(value, dict):
+        return None
+    block, pid = rex_object_id(value.get('block'), 'block'), rex_pid(value.get('pid'))
+    start, domain = value.get('start'), value.get('domain')
+    if (block and pid and isinstance(start, str) and re.fullmatch(r'[0-9]{1,24}', start) and
+            isinstance(domain, str) and domain.startswith('linux:') and len(domain) <= 256):
+        return {'block': block, 'pid': pid, 'start': start, 'domain': domain}
+    return None
+
+
+def rex_hook_binding(provider, state_dir):
+    # Codex can omit a thread ID from its terminal record. Capture the
+    # provider's real process incarnation while its own hook supplies the ID.
+    if provider != 'codex' or not rex_osc_enabled(state_dir):
+        return None
+    block = rex_object_id(os.environ.get('REX_BLOCK'), 'block')
+    if not block:
+        return None
+    pid = os.getppid()
+    for _ in range(16):
+        if not rex_pid(pid):
+            break
+        path = Path('/proc') / str(pid)
+        try:
+            if path.stat().st_uid != os.getuid():
+                break
+            executable = Path(os.readlink(path / 'exe').removesuffix(' (deleted)')).name
+            if executable == 'codex':
+                identity = claude_process_identity(pid, 0.1)
+                if identity:
+                    return rex_binding({'block': block, 'pid': pid, 'start': identity[0], 'domain': identity[1]})
+                break
+            pid = int((path / 'stat').read_text().rsplit(')', 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            break
+    return None
+
+
+def rex_claude_session(home, pid, process):
+    path = home / '.claude' / 'sessions' / f'{pid}.json'
+    if not safe_home_path(path, home):
+        return None
+    value = bounded_json(path, 16384)
+    if (isinstance(value, dict) and value.get('pid') == pid and value.get('kind') == 'interactive' and
+            (value.get('procStart'), value.get('pidDomain')) == process):
+        return canonical_thread_id(value.get('sessionId'))
+    return None
+
+
+def rex_antigravity_sessions(home, pid):
+    """The live CLI holds the UUID-named presence file for its conversation."""
+    presence = home / '.gemini' / 'antigravity-cli' / 'presence'
+    if not safe_home_path(presence, home):
+        return set()
+    identities = set()
+    try:
+        with os.scandir(Path('/proc') / str(pid) / 'fd') as entries:
+            for index, entry in enumerate(entries):
+                if index >= 256:
+                    return set()
+                try:
+                    path = Path(os.readlink(entry.path))
+                    if path.parent == presence and path.suffix == '.lock':
+                        identity = canonical_thread_id(path.stem)
+                        if identity:
+                            identities.add(identity)
+                except OSError:
+                    pass
+    except OSError:
+        return set()
+    return identities
+
+
+def osc7501_records(records, pid, started, now):
+    """Normalize observed records without retaining titles, messages or owner metadata."""
+    selected = {}
+    conflicts = set()
+    for entry in records:
+        if not isinstance(entry, dict):
+            continue
+        owner, state = entry.get('owner'), entry.get('state')
+        if (not isinstance(owner, dict) or rex_pid(owner.get('pid')) != pid or
+                not isinstance(state, str) or state not in OSC_STATUS):
+            continue
+        app = entry.get('effective_app') or entry.get('app')
+        if not isinstance(app, str) or app not in REX_APPS:
+            continue
+        identity = entry.get('id', '')
+        if not isinstance(identity, str) or len(identity) > 128:
+            continue
+        if identity and not re.fullmatch(r'[A-Za-z0-9_.+-]{1,32}(?:/[A-Za-z0-9_.+-]{1,32}){0,7}', identity):
+            continue
+        timestamp = entry.get('updated_at')
+        if (not isinstance(timestamp, str) or len(timestamp) > 50 or
+                re.fullmatch(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})', timestamp) is None):
+            continue
+        observed = parse_time(timestamp, None)
+        if observed is None or not started <= observed <= now:
+            continue
+        provider = REX_APPS[app]
+        key = (provider, identity)
+        if key in selected:
+            conflicts.add(key)
+        kind = entry.get('kind')
+        selected[key] = (state, observed, kind if kind in ('permission', 'question', 'auth') else None)
+    return {key: value for key, value in selected.items() if key not in conflicts}
+
+
+def rex_osc_observations(home, sessions, hook_bindings, now):
+    deadline = time.monotonic() + 1.5
+    raw = rex_json(['ls', '--json'], deadline) or {}
+    groups = raw.get('sessions')
+    if not isinstance(groups, list) or len(groups) > 32:
+        return {}
+    candidates = {}
+    seen = set()
+    conflicts = set()
+    for group in groups:
+        session_id = rex_object_id(group.get('session_id'), 'session') if isinstance(group, dict) else None
+        if time.monotonic() >= deadline:
+            return {}
+        if not session_id:
+            continue
+        listing = rex_json(['block', 'ls', '-s', session_id, '--json'], deadline) or {}
+        blocks = listing.get('blocks')
+        if not isinstance(blocks, list) or len(blocks) > 48:
+            return {}
+        for block in blocks:
+            if len(seen) >= 64 or time.monotonic() >= deadline:
+                return {}  # Partial inventory cannot rule out duplicate bindings.
+            if not isinstance(block, dict) or block.get('creator_name') != 'com.superlogical.terminal':
+                continue
+            block_id = rex_object_id(block.get('block_id'), 'block')
+            if not block_id or block_id in seen:
+                continue
+            seen.add(block_id)
+            result = rex_json(['block', 'call', '-b', block_id, 'program_status'], deadline) or {}
+            records = result.get('records')
+            if not isinstance(records, list) or len(records) > 256:
+                return {}
+            if not records:
+                continue
+            proc = rex_json(['block', 'call', '-b', block_id, 'process'], deadline)
+            if proc is None:
+                return {}
+            foreground = proc.get('foreground')
+            if not isinstance(foreground, dict) or foreground.get('user_id') != os.getuid():
+                continue
+            pid = rex_pid(foreground.get('pid'))
+            process = claude_process_identity(pid, 0.1) if pid else None
+            started = linux_process_started_at(process[0]) if process else None
+            if started is None:
+                continue
+            entries = osc7501_records(records, pid, started, now)
+            for provider, name in entries:
+                if name:  # A named worker cannot establish a session binding.
+                    continue
+                bound_at = started
+                if provider == 'claude':
+                    identity = rex_claude_session(home, pid, process)
+                elif provider == 'antigravity':
+                    identities = rex_antigravity_sessions(home, pid)
+                    identity = next(iter(identities)) if len(identities) == 1 else None
+                else:
+                    bindings = hook_bindings.get((provider, block_id, pid, *process), {})
+                    identity, bound_at = next(iter(bindings.items())) if len(bindings) == 1 else (None, started)
+                key = (provider, identity)
+                root = entries[(provider, '')]
+                session = sessions.get(key)
+                if (not session or session.get('isHelper') or session.get('parentId') or
+                        root[1] < bound_at or claude_process_identity(pid, 0.1) != process):
+                    continue
+                if key in candidates:
+                    conflicts.add(key)
+                scope = hashlib.sha256(json.dumps([provider, block_id, pid, *process]).encode()).hexdigest()
+                children = {name: value for (app, name), value in entries.items()
+                            if app == provider and name and value[1] >= bound_at}
+                candidates[key] = (scope, root, children)
+    return {key: value for key, value in candidates.items() if key not in conflicts}
+
+
+def apply_osc7501(session, root, children, now, previous):
+    state, at, kind = root
+    background = normalized_background(session.get('background'))
+    provider_time = (background or {}).get('foregroundUpdatedAt', session['updatedAt'])
+    current = parse_time(provider_time, now)
+    provider_state = (background or {}).get('foregroundState', session['state'])
+    if session.get('_staleWorking'):
+        provider_state = 'working'
+    if session['state'] == 'blocked' or at < parse_time(previous.get('rootAt'), at):
+        return previous
+
+    prior_done = parse_time(previous.get('doneAt'), None)
+    if state == 'idle' and prior_done and prior_done >= current:
+        state, at = 'done', prior_done
+    discovery_only = session['provider'] == 'antigravity' and session.get('activity') == 'Lifecycle hooks not observed'
+    agrees_on_work = state == 'working' and provider_state == 'working'
+    if (at >= current or discovery_only or agrees_on_work) and not (state == 'idle' and provider_state == 'finished'):
+        foreground, activity, _ = OSC_STATUS[state]
+        if state == 'done':
+            started_work = parse_time(previous.get('workAt'), None)
+            if prior_done is not None:
+                at = max(current, prior_done) if provider_state == 'finished' else prior_done
+            elif provider_state == 'finished' and (started_work is None or current >= started_work):
+                # The provider and terminal saw the same completion. Reuse the
+                # existing receipt unless we observed newer work between them.
+                at = current
+        elif agrees_on_work:
+            at = max(at, current)
+        elif state == 'blocked':
+            activity = {'permission': 'Needs permission', 'auth': 'Sign-in needed'}.get(kind, activity)
+        session.update(state=foreground, activity=activity, updatedAt=stamp(at), _osc7501Foreground=True)
+        if background:
+            background.update(foregroundState=foreground, foregroundUpdatedAt=stamp(at), foregroundObservedAt=stamp(now))
+    history = {'rootAt': stamp(root[1])}
+    if state == 'done' and session.get('_osc7501Foreground'):
+        history['doneAt'] = stamp(at)
+    elif state in ('working', 'blocked'):
+        history['workAt'] = stamp(root[1])
+    if children and not background:
+        background = dict(version=1, foregroundState=session['state'],
+                          foregroundUpdatedAt=session['updatedAt'], tasks=[])
+        if session.get('_osc7501Foreground'):
+            background['foregroundObservedAt'] = stamp(now)
+    if background:
+        history['tasks'] = apply_osc7501_children(background, children, now, previous.get('tasks'))
+        if background['tasks'] or session.get('background'):
+            session['background'] = background
+    finalize(session, now)
+    return history
+
+
+def previous_osc_task(value, task_id):
+    if not isinstance(value, dict) or not isinstance(value.get('status'), str) or value['status'] not in BACKGROUND_STATUSES:
+        return None
+    updated, started = (parse_time(value.get(date), None) for date in ('updatedAt', 'startedAt'))
+    if updated is None or started is None or started > updated:
+        return None
+    return dict(id=task_id, kind='other', label='Terminal background task', status=value['status'],
+                startedAt=stamp(started), updatedAt=stamp(updated), observedAt=stamp(updated))
+
+
+def apply_osc7501_children(background, children, now, previous):
+    remembered = previous if isinstance(previous, dict) else {}
+    current_ids = set()
+    for name, (child_state, child_at, _) in children.items():
+        # OSC IDs identify terminal records. Use a provider task's kind only
+        # when its exact ID corroborates the relationship.
+        old = next((task for task in background['tasks'] if task['id'] == name), None)
+        task_id = name if old else 'osc7501:' + hashlib.sha256(name.encode()).hexdigest()[:32]
+        prior = previous_osc_task(remembered.get(task_id), task_id) if old is None else None
+        existing = old or prior
+        status = OSC_STATUS[child_state][2]
+        if existing is None and status not in BACKGROUND_ACTIVE:
+            continue  # No receipt for a cold-start retained terminal record.
+        if existing is not None:
+            existing_at = parse_time(existing['updatedAt'], now)
+            if child_at < existing_at and status != existing['status']:
+                continue
+            child_at = max(child_at, existing_at)
+        if prior is not None:
+            background['tasks'].append(prior)
+        new_run = existing is not None and existing['status'] not in BACKGROUND_ACTIVE and status == 'running'
+        # Avoid replaying an old launch, even if the terminal reorders reports.
+        observe_background_task(background, task_id, old['kind'] if old else 'other', status, child_at,
+                                old['label'] if old else 'Terminal background task', new_launch=new_run)
+        for task in background['tasks']:
+            if task['id'] == task_id:
+                task['observedAt'] = stamp(now)
+        if old is None:
+            current_ids.add(task_id)
+    return {task['id']: {field: task[field] for field in ('startedAt', 'updatedAt', 'status')}
+            for task in background['tasks'] if task['id'] in current_ids}
+
+
+def reconcile_rex_osc(home, state_dir, sessions, bindings, now):
+    observations = rex_osc_observations(home, sessions, bindings, now)
+    if not observations:
+        return
+    # An isolated metadata file uses the existing bounded, no-follow hook
+    # store. Keep only hashes, transition times and known worker lifetimes.
+    name = '.rex-osc7501-state'
+    try:
+        with provider_hook_store(home, state_dir) as fd:
+            raw = bounded_json(name, MAX_CACHE_BYTES, dir_fd=fd)
+            history = raw if isinstance(raw, dict) and len(raw) <= 64 else {}
+            recent, updated = {}, {}
+            for scope, entry in history.items():
+                if isinstance(entry, dict) and re.fullmatch(r'[0-9a-f]{64}', scope):
+                    last_seen = parse_time(entry.get('seenAt'), None)
+                    if last_seen and now - last_seen <= timedelta(hours=6):
+                        recent[scope] = entry
+            for key, (scope, root, children) in observations.items():
+                identity = hashlib.sha256(key[1].encode()).hexdigest()
+                old = recent.get(scope, {})
+                if parse_time(old.get('seenAt'), now) > now:
+                    continue
+                changed = old.get('session') not in (None, identity)
+                after = now if changed else parse_time(old.get('boundAfter'), None)
+                if changed or (after and root[1] < after):
+                    lifecycle = {}
+                else:
+                    if after:
+                        children = {name: child for name, child in children.items() if child[1] >= after}
+                    candidate = dict(sessions[key])
+                    lifecycle = apply_osc7501(candidate, root, children, now, old)
+                    updated[key] = candidate
+                recent[scope] = dict(lifecycle, session=identity, seenAt=stamp(now),
+                                     boundAfter=stamp(after) if after else None)
+            latest = dict(sorted(recent.items(), key=lambda pair: pair[1]['seenAt'], reverse=True)[:64])
+            provider_atomic_json(fd, name, latest)
+            sessions.update(updated)
+    except (OSError, ValueError):
+        pass  # Retain the provider path when private observation state is unavailable.
+
+
 def session_open_urls(session):
     """Provider-owned navigation; never derive a mobile bridge ID from a hook UUID."""
     if not session or session.get('isHelper') or session.get('parentId'):
@@ -880,18 +1272,19 @@ def base_session(identity, provider, cwd, updated, title=None, parent=None):
 
 
 def finalize(session, now):
-    if session and session.get('provider') in ADDITIONAL_PROVIDERS:
+    if session and not session.get('_osc7501Foreground') and session.get('provider') in ADDITIONAL_PROVIDERS:
         age = (now - parse_time(session['updatedAt'], now)).total_seconds()
         if not -60 <= age <= STALE_SECONDS:
+            if session['state'] == 'working':
+                session['_staleWorking'] = True
             session.update(state='unknown', activity='No recent lifecycle signal')
             return session
     if session and session.get('background'):
         return apply_background(session, now)
-    if session and session['state'] == 'working':
+    if session and session['state'] == 'working' and not session.get('_osc7501Foreground'):
         updated = parse_time(session['updatedAt'], now)
         if (now - updated).total_seconds() > STALE_SECONDS:
-            session['state'] = 'unknown'
-            session['activity'] = 'No recent lifecycle signal'
+            session.update(state='unknown', activity='No recent lifecycle signal', _staleWorking=True)
     return session
 
 
@@ -924,6 +1317,9 @@ def normalized_background(value):
         return None
     result = dict(version=1, foregroundState=value['foregroundState'], foregroundUpdatedAt=stamp(foreground),
                   tasks=tasks, incomplete=value.get('incomplete') is True)
+    observed = parse_time(value.get('foregroundObservedAt'), None)
+    if observed is not None and observed >= foreground:
+        result['foregroundObservedAt'] = stamp(observed)
     inventory_at = parse_time(value.get('inventoryAt'), None)
     if inventory_at:
         result['inventoryAt'] = stamp(inventory_at)
@@ -999,6 +1395,8 @@ def apply_background(session, now):
         return session
     session['background'] = background
     foreground = background['foregroundState']
+    foreground_seen = parse_time(background.get('foregroundObservedAt', background['foregroundUpdatedAt']), now)
+    foreground_fresh = -60 <= (now - foreground_seen).total_seconds() <= STALE_SECONDS
     active = [task for task in background['tasks'] if task['status'] in ('running', 'unknown', 'needsAttention')]
     uncertain = background.get('incomplete') is True or any(task['status'] == 'unknown' or
                     not -60 <= (now - parse_time(task['observedAt'], now)).total_seconds() <= STALE_SECONDS for task in active)
@@ -1006,7 +1404,7 @@ def apply_background(session, now):
         return session
     if foreground == 'needsAttention' or any(task['status'] == 'needsAttention' for task in active):
         session.update(state='needsAttention', activity='Background agent needs input')
-    elif foreground == 'working' and -60 <= (now - parse_time(background['foregroundUpdatedAt'], now)).total_seconds() <= STALE_SECONDS:
+    elif foreground == 'working' and foreground_fresh:
         session.update(state='working', activity='Working')
     elif any(task['kind'] != 'monitor' and task['status'] == 'running' and
              -60 <= (now - parse_time(task['observedAt'], now)).total_seconds() <= STALE_SECONDS for task in active):
@@ -1018,7 +1416,7 @@ def apply_background(session, now):
         session.update(state='idle', activity='Monitoring')
     else:
         session.update(state=foreground, activity='Turn completed' if foreground == 'finished' else session.get('activity', ''))
-        if foreground == 'working' and (now - parse_time(background['foregroundUpdatedAt'], now)).total_seconds() > STALE_SECONDS:
+        if foreground == 'working' and not foreground_fresh:
             session.update(state='unknown', activity='No recent lifecycle signal')
     # Lifecycle time is stable across polls. Liveness checks never manufacture Done.
     session['updatedAt'] = max([background['foregroundUpdatedAt']] +
@@ -1765,6 +2163,11 @@ def valid_session(value, provider=None):
         if unknown is not None and (not isinstance(unknown, str) or len(unknown) > 50):
             return None
         set_pending_input(result, calls, unknown)
+    binding = rex_binding(value.get('_rexBinding')) if value['provider'] == 'codex' else None
+    if binding and not result['isHelper']:
+        binding_at = parse_time(value['_rexBinding'].get('boundAt'), None)
+        if binding_at:
+            result['_rexBinding'] = dict(binding, boundAt=stamp(binding_at))
     events = value.get('_hookEvents')
     if events is not None:
         if not isinstance(events, list) or len(events) > MAX_HOOK_EVENTS:
@@ -2354,6 +2757,8 @@ def make_snapshot(home, state_dir, now, host_name=None):
     transcript_paths = {}
     bridge_links = {}
     ended_bridge_sessions = set()
+    observe_rex = rex_osc_enabled(state_dir)
+    rex_bindings = {}
     errors = []
     cached = load_parse_cache(state_dir / 'parse-cache.json')
     next_cache = {}
@@ -2408,6 +2813,10 @@ def make_snapshot(home, state_dir, now, host_name=None):
                 continue
             provider, identity = entry['provider'], entry['id']
             key = (provider, identity)
+            binding = entry.get('_rexBinding') if observe_rex else None
+            if binding:
+                association = (provider, binding['block'], binding['pid'], binding['start'], binding['domain'])
+                rex_bindings.setdefault(association, {})[identity] = parse_time(binding['boundAt'], now)
             if provider == 'claude':
                 bridge_links[key] = entry.get('_bridgeSessionID')
                 lifecycle = [event for event in entry.get('_hookEvents', [])
@@ -2480,6 +2889,8 @@ def make_snapshot(home, state_dir, now, host_name=None):
     goal_identities = merge_goal_markers(sessions, state_dir, home, transcript_identities)
     if goal_identities is None:
         errors.append('Goal status unavailable')
+    if observe_rex:
+        reconcile_rex_osc(home, state_dir, sessions, rex_bindings, now)
     additional_links = additional_provider_links(state_dir)
     missing_bridges = {identity for (provider, identity), session in sessions.items()
                        if provider == 'claude' and not session.get('isHelper') and not session.get('parentId') and
@@ -2967,6 +3378,15 @@ def ingest_hook(provider, event, home, state_dir, now):
             result['_bridgeSessionID'] = bridge
     result['_hookStateVersion'] = HOOK_STATE_VERSION
     result['_hookEvents'] = (session.get('_hookEvents', []) + [observation])[-MAX_HOOK_EVENTS:]
+    if event.get('hook_event_name') == 'SessionEnd' or result.get('isHelper') or result.get('parentId'):
+        result.pop('_rexBinding', None)
+    elif binding := rex_hook_binding(provider, state_dir):
+        prior = session.get('_rexBinding') or {}
+        same_process = rex_binding(prior) == binding
+        if not same_process or event.get('hook_event_name') == 'SessionStart':
+            result['_rexBinding'] = dict(binding, boundAt=stamp(now))
+        else:
+            result['_rexBinding'] = prior
     atomic_json(path, result)
     goal_status = structured_goal_status(provider, event)
     if goal_status is not None:
