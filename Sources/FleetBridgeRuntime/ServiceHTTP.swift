@@ -1,0 +1,129 @@
+import Foundation
+import FleetBridgeCore
+
+public struct ServiceHTTPError:Error {public let status:Int;public let message:String}
+
+public struct ServiceHTTPRequest:Sendable {
+    public let method:String
+    public let path:String
+    public let headers:[String:String]
+    public let body:Data
+    public static func parse(_ bytes:Data,maximumBodyBytes:Int=16384)throws->Self? {
+        guard let boundary=bytes.range(of:Data("\r\n\r\n".utf8)) else {
+            if bytes.count>16384 {throw ServiceHTTPError(status:431,message:"Headers Too Large")};return nil
+        }
+        guard boundary.upperBound<=16384 else {throw ServiceHTTPError(status:431,message:"Headers Too Large")}
+        guard let text=String(data:bytes[..<boundary.lowerBound],encoding:.ascii) else {throw ServiceHTTPError(status:400,message:"Bad Request")}
+        let lines=text.components(separatedBy:"\r\n"),first=(lines.first ?? "").split(separator:" ",omittingEmptySubsequences:false)
+        guard first.count==3,["HTTP/1.1","HTTP/1.0"].contains(String(first[2])) else {throw ServiceHTTPError(status:400,message:"Bad Request")}
+        let method=String(first[0]),path=String(first[1])
+        guard ["GET","HEAD","POST"].contains(method) else {throw ServiceHTTPError(status:405,message:"Method Not Allowed")}
+        guard !path.isEmpty,path.utf8.count<=4096,path.rangeOfCharacter(from:.controlCharacters)==nil else {throw ServiceHTTPError(status:400,message:"Bad Request")}
+        var headers:[String:String]=[:]
+        for line in lines.dropFirst() {
+            guard let colon=line.firstIndex(of:":") else {throw ServiceHTTPError(status:400,message:"Bad Request")}
+            let name=String(line[..<colon]).lowercased()
+            guard name.range(of:"^[a-z0-9-]+$",options:.regularExpression) != nil,headers[name]==nil else {throw ServiceHTTPError(status:400,message:"Bad Request")}
+            headers[name]=String(line[line.index(after:colon)...]).trimmingCharacters(in:.whitespaces)
+        }
+        guard headers["transfer-encoding"]==nil else {throw ServiceHTTPError(status:400,message:"Bad Request")}
+        var length=0
+        if let value=headers["content-length"] {
+            guard value.range(of:"^(0|[1-9][0-9]{0,9})$",options:.regularExpression) != nil,let count=Int(value) else {throw ServiceHTTPError(status:400,message:"Bad Request")}
+            guard count<=maximumBodyBytes else {throw ServiceHTTPError(status:413,message:"Request Too Large")};length=count
+        }
+        if method=="POST" {
+            guard length>0,headers["content-type"]?.lowercased()=="application/json" else {throw ServiceHTTPError(status:400,message:"Bad Request")}
+        } else if length != 0 {throw ServiceHTTPError(status:400,message:"Bad Request")}
+        let body=Data(bytes[boundary.upperBound...])
+        guard body.count<=length else {throw ServiceHTTPError(status:400,message:"Bad Request")}
+        if body.count<length {return nil}
+        return Self(method:method,path:path,headers:headers,body:body)
+    }
+}
+
+public struct ServiceHTTPResult:Sendable {
+    public let status:Int
+    public let message:String
+    public let body:Data
+    public init(status:Int,message:String,body:Data?=nil) {
+        self.status=status;self.message=message
+        self.body=body ?? (try? JSONSerialization.data(withJSONObject:["error":message],options:.sortedKeys)) ?? Data()
+    }
+    public func encoded(head:Bool=false)->Data {
+        let header="HTTP/1.1 \(status) \(message)\r\nContent-Type: application/json; charset=utf-8\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\nContent-Length: \(body.count)\r\n\r\n"
+        return Data(header.utf8)+(head ? Data() : body)
+    }
+}
+
+public enum ServiceInterface:Sendable {case mobile,admin}
+
+/// Interface selection belongs to the listener, never to an incoming request.
+@MainActor public final class ServiceRouter {
+    private let engine:AgentStateEngine
+    private let interface:ServiceInterface
+    private let token:String
+    private let startedAt=Date()
+    public var statusProvider:(()->ServiceStatus)?
+    public init(engine:AgentStateEngine,interface:ServiceInterface,token:String) {self.engine=engine;self.interface=interface;self.token=token}
+    public func respond(to request:ServiceHTTPRequest,at now:Date=Date())->ServiceHTTPResult {
+        guard authorized(request) else {return reply(401,"Unauthorized")}
+        do {
+            switch interface {
+            case .mobile:
+                if ["GET","HEAD"].contains(request.method),["/v1/widgets","/wokintosh/v1/widgets"].contains(request.path) {
+                    guard engine.state.configuration.publishing.enabled else {return reply(503,"Publishing Unavailable")}
+                    return reply(200,"OK",try engine.feed(at:now).encoded())
+                }
+                if request.method=="POST",["/v1/agent-actions","/wokintosh/v1/agent-actions"].contains(request.path) {
+                    guard request.body.count<=16384 else {return reply(413,"Request Too Large")}
+                    try engine.apply(AgentControlCommand.decode(request.body),at:now)
+                    return reply(200,"OK",try engine.feed(at:now).encoded())
+                }
+            case .admin:
+                if ["GET","HEAD"].contains(request.method),request.path=="/v1/status" {
+                    let status=statusProvider?() ?? ServiceStatus(instanceID:engine.snapshot.epoch,processID:ProcessInfo.processInfo.processIdentifier,startedAt:startedAt,lastPollAt:engine.state.feeds.values.compactMap(\.refreshedAt).max(),sourceCount:engine.state.feeds.count,publishingEnabled:engine.state.configuration.publishing.enabled)
+                    return reply(200,"OK",try JSONEncoder().encode(status))
+                }
+                if ["GET","HEAD"].contains(request.method),request.path=="/v1/state" {return reply(200,"OK",try JSONEncoder().encode(engine.snapshot))}
+                if request.method=="POST",request.path=="/v1/configuration" {
+                    let change=try JSONDecoder().decode(ServiceConfigurationChange.self,from:request.body)
+                    try engine.updateConfiguration(change.configuration,expectedRevision:change.expectedRevision)
+                    return reply(200,"OK",try JSONEncoder().encode(engine.snapshot))
+                }
+                if request.method=="POST",request.path=="/v1/agent-actions" {
+                    let action=try JSONDecoder().decode(LocalAgentAction.self,from:request.body)
+                    try engine.apply(action.command,origin:.local(action.view),at:now)
+                    return reply(200,"OK",try JSONEncoder().encode(engine.snapshot))
+                }
+            }
+            return reply(404,"Not Found")
+        } catch let error as AgentControlError {
+            switch error {
+            case .conflict:return reply(409,"Session Changed")
+            case .disabled:return reply(403,"Controls Disabled")
+            case .invalid:return reply(400,"Bad Request")
+            case .busy:return reply(429,"Action Busy")
+            case .unconfirmed:return reply(503,"Action Unconfirmed")
+            }
+        } catch let error as FleetBridgeError {
+            switch error {
+            case .conflict:return reply(409,"Settings Changed")
+            case .invalid:return reply(400,"Bad Request")
+            case .unsupported:return reply(409,"Unsupported Version")
+            case .oversized:return reply(413,"Response Too Large")
+            case .unavailable:return reply(503,"Unavailable")
+            }
+        } catch is DecodingError {return reply(400,"Bad Request")}
+        catch {return reply(503,request.method=="POST" ? "Action Unconfirmed" : "Unavailable")}
+    }
+    private func reply(_ status:Int,_ message:String,_ body:Data?=nil)->ServiceHTTPResult {ServiceHTTPResult(status:status,message:message,body:body)}
+    private func authorized(_ request:ServiceHTTPRequest)->Bool {
+        let supplied=request.headers["authorization"] ?? ""
+        guard supplied.prefix(7).lowercased()=="bearer " else {return false}
+        let a=Array(supplied.dropFirst(7).utf8),b=Array(token.utf8)
+        var difference=a.count ^ b.count
+        for i in 0..<max(a.count,b.count) {difference |= Int((i<a.count ? a[i] : 0) ^ (i<b.count ? b[i] : 0))}
+        return !b.isEmpty && difference==0
+    }
+}

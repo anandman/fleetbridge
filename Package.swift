@@ -3,14 +3,16 @@ import PackageDescription
 let package = Package(
     name: "FleetBridge", platforms: [.macOS(.v14), .iOS(.v17)],
     products: [
+        .executable(name: "fleetbridge", targets: ["FleetBridgeCLI"]),
         .library(name: "FleetBridgeCore", targets: ["FleetBridgeCore"]),
         .library(name: "FleetBridgeRuntime", targets: ["FleetBridgeRuntime"]),
         .library(name: "FleetBridgeMacTransport", targets: ["FleetBridgeMacTransport"]),
         .library(name: "CollectorResources", targets: ["CollectorResources"])
     ],
     targets: [
+        .executableTarget(name: "FleetBridgeCLI", dependencies: ["FleetBridgeCore", "FleetBridgeMacTransport", "FleetBridgeRuntime"]),
         .target(name: "FleetBridgeCore"),
-        .target(name: "FleetBridgeRuntime", dependencies: ["FleetBridgeCore"]),
+        .target(name: "FleetBridgeRuntime", dependencies: ["FleetBridgeCore", "FleetBridgeMacTransport"]),
         .target(name: "FleetBridgeMacTransport", dependencies: ["FleetBridgeCore"]),
         .target(name: "CollectorResources", path: "collector", exclude: ["tests"],
                 sources: ["CollectorResources.swift"], resources: [.copy("wokintosh_agent.py")]),
