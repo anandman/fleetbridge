@@ -15,7 +15,7 @@ def package(output):
         raise ValueError("Canonical collector has no valid version")
     version = match.group(1).decode()
     output.mkdir(parents=True, exist_ok=True)
-    archive = output / ("commandore-collectors-" + version + ".zip")
+    archive = output / ("fleetbridge-collectors-" + version + ".zip")
     with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as result:
         entries = [("wokintosh-agent", source, 0o755)]
         entries += [(name, (root / name).read_bytes(), 0o644)
@@ -27,7 +27,7 @@ def package(output):
             member.compress_type = zipfile.ZIP_DEFLATED
             result.writestr(member, data)
     manifest = {"format": "dev.commandore.collectors", "version": 1,
-                "coreVersion": "0.1.0", "collectorVersion": version,
+                "coreVersion": "0.2.0", "collectorVersion": version,
                 "sha256": hashlib.sha256(source).hexdigest(),
                 "archive": archive.name,
                 "archiveSHA256": hashlib.sha256(archive.read_bytes()).hexdigest()}

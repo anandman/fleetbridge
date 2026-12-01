@@ -42,6 +42,17 @@ import FleetBridgeMacTransport
         try store.save(engine.state)
         let router=ServiceRouter(engine:engine,interface:.admin,token:adminToken)
         router.statusProvider={ [weak self] in self?.status }
+        router.pairingProvider={ [weak self] in
+            guard let self else {throw FleetBridgeError.unavailable}
+            let options=self.engine.state.configuration.publishing
+            guard options.enabled,!options.endpoint.isEmpty else {return nil}
+            guard let token=try self.credentials.load(account:options.publisherID) else {throw FleetBridgeError.unavailable}
+            return try PhonePairing(endpoint:options.endpoint,token:token)
+        }
+        router.onRotateKey={ [weak self] in
+            guard let self,self.engine.state.configuration.publishing.enabled else {throw FleetBridgeError.unavailable}
+            try self.credentials.save(ServicePrivateFiles.randomToken(),account:self.engine.state.configuration.publishing.publisherID)
+        }
         router.onMigration={ [weak self] request in
             guard let self else {throw FleetBridgeError.unavailable}
             try ServiceMigration.apply(request,directory:self.directory,engine:self.engine,credentials:self.credentials)
@@ -68,7 +79,7 @@ import FleetBridgeMacTransport
     private func adminRequest(_ request:ServiceHTTPRequest,router:ServiceRouter)async->ServiceHTTPResult {
         guard !shuttingDown else {return ServiceHTTPResult(status:503,message:"Unavailable")}
         let reply=router.respond(to:request)
-        if reply.status==200,request.method=="POST",["/v1/configuration","/v1/migration"].contains(request.path) {
+        if reply.status==200,request.method=="POST",["/v1/configuration","/v1/migration","/v1/access-key"].contains(request.path) {
             do {
                 try await synchronizeMobile(createIfMissing:true)
                 try saveRegistry()

@@ -39,7 +39,7 @@ public struct FleetBridgeConfiguration:Codable,Equatable,Sendable {
         if !views.contains(where:{$0.id==fleetViewID}) {views.insert(AgentView(id:fleetViewID),at:0)}
     }
     public var isValid:Bool {
-        publishing.isValid && views.count<=128 && views.contains(where:{$0.id==fleetViewID}) &&
+        publishing.isValid && views.count<=129 && views.filter(\.published).count<=128 && views.contains(where:{$0.id==fleetViewID}) &&
         views.allSatisfy(\.isValid) && Set(views.map(\.id)).count==views.count && machines.count<=128 &&
         Set(machines.map(\.id)).count==machines.count && machines.allSatisfy {
             !$0.name.isEmpty && $0.name.utf8.count<=720 && $0.name.rangeOfCharacter(from:.controlCharacters)==nil &&

@@ -1,45 +1,60 @@
 # FleetBridge
 
-Collectors and the shared Swift package used by [Wokintosh](https://github.com/anandman/wokintosh) and [Commandore](https://github.com/anandman/commandore).
+FleetBridge collects machine and coding-agent status and provides one shared agent-state authority for [Wokintosh](https://github.com/anandman/wokintosh) and [Commandore](https://github.com/anandman/commandore). The macOS background service keeps running when either client closes. No dashboard widget is required.
 
-The collectors observe Claude Code, Codex, Antigravity and OpenCode sessions plus system resources. Antigravity and OpenCode remain labelled Untested. Hooks are observational. This first extracted release adds no listening service or agent execution/control.
+## What runs where
 
-## Requirements and collection
+- **Service:** macOS 14+, Swift tools 6, Swift 5 language mode. One per-user LaunchAgent owns SSH connections, snapshots, review/manual-Blocked/background-role bookkeeping, independent Agent lists and private mobile publishing.
+- **Collectors:** Python 3.10+ standard library, macOS or Linux. Observe Claude Code, Codex, Antigravity and OpenCode plus CPU, RAM and disks. Antigravity/OpenCode remain Untested. Collector and hook identifiers stay compatible with existing installations; polling never installs hooks.
+- **Clients:** Wokintosh is the Mac dashboard. Commandore Alpha is the iPhone/iPad app and widgets. Both use the same state. Notifications, OSC 7501 and agent execution are future work.
 
-Python 3.10+ on macOS or Linux; standard library only. SQLite support is recommended. Run a snapshot locally or over SSH:
+One backend carries the existing machine, Music and Calendar snapshot payloads. For this MVP, native Music/Calendar readers and permissions remain in Wokintosh on source Macs. Those source apps must keep running to refresh shared native data; quitting the display-side Wokintosh does not stop collection or Agent publishing. Remote music control is not implemented.
+
+## Packages and versions
+
+`FleetBridgeCore` contains portable models, rendering/tracking, protocol-1 mobile contracts and clients. `FleetBridgeMacTransport` contains SSH/process/Python and explicit collector installation transport. `FleetBridgeRuntime` contains the authority, polling and HTTP service. `FleetBridgeHosting` installs and connects to the shared user service. `CollectorResources` contains the canonical Python collector. The `fleetbridge` executable is macOS-only; iOS clients depend only on Core.
+
+Clients pin an immutable FleetBridge revision or release from `https://github.com/anandman/fleetbridge.git`. Minimum iOS/iPadOS version is 17. The original 0.1.0 release retains its `CommandoreCore` product through the old repository URL redirect. Runtime 0.2.0 retains collector 2.1.2 and snapshot schemaVersion 1; these are separate version lines.
+
+## Automatic installation
+
+Wokintosh bundles the service and collector from the same pinned checkout. On first live startup it installs to `~/Library/Application Support/FleetBridge/versions`, with private state under `data`, and loads `~/Library/LaunchAgents/dev.fleetbridge.service.plist`. It starts at login and restarts after a crash, without root. Compatible newer installations are reused; an older client cannot silently downgrade one. Installation verifies runtime signatures and manifest hashes before switching launch configuration, retaining the previous version for rollback.
+
+First migration backs up legacy client inputs privately, preserves the publisher identity/access key, machines, review state and selected list IDs, then records a durable one-time receipt. A default **Fleet** list exists independently of the dashboard. Publishing stays off if it was off. A later client adopts established service state rather than importing its older layout. Setup exports do not contain service secrets, consent or bookkeeping.
+
+## Interfaces and privacy
+
+The service has two authenticated **loopback-only** listeners:
+
+- Mobile: `127.0.0.1:8787`, existing `/wokintosh/v1/widgets` and `/wokintosh/v1/agent-actions` routes. Publish only over private Tailscale Serve HTTPS 9443. No Funnel. Publishing and remote bookkeeping controls are opt-in.
+- Local administration: an ephemeral loopback port and a separate random credential in private `data/service.json`. The phone key cannot read administration/state/configuration or install collectors. Never expose this port through Serve.
+
+Existing Tailscale configuration and pairing continue to work after migration. Credentials stay in Keychain. Bootstrap, registry, cache and state files are private; do not share them or commit them. The CLI `status` output omits credentials. Feed 1 MiB/action 16 KiB/admin-request 1 MiB limits and stale/idempotent action checks are enforced. State commits finish before successful acknowledgement. A disconnected source retains its original observation time and is reported offline.
+
+## Development and checks
+
+    swift test --scratch-path /private/tmp/fleetbridge-build
+    swift build --product fleetbridge --scratch-path /private/tmp/fleetbridge-build
+    FLEETBRIDGE_TEST_BINARY="$(swift build --scratch-path /private/tmp/fleetbridge-build --show-bin-path)/fleetbridge" swift test --scratch-path /private/tmp/fleetbridge-build --filter ServiceInstallerTests
+    FLEETBRIDGE_TEST_BINARY="$(swift build --scratch-path /private/tmp/fleetbridge-build --show-bin-path)/fleetbridge" python3 -m unittest discover -s integration/tests -v
+    python3 -m unittest discover -s collector/tests -v
+    python3 -m unittest discover -s script/tests -v
+    ./script/package.sh /private/tmp/fleetbridge-collectors-dist
+
+Tests use temporary profiles, fixture collectors and ephemeral ports, without real launchd, Keychain, SSH hosts or provider sessions. The integration suite copies the executable outside its build tree and checks continued collection, restart, authentication boundaries and migration retry. The temporary installation test uses its own child process rather than the real LaunchAgent.
+
+For a deliberate standalone development instance, use an owned private directory and an explicit collector path:
+
+    fleetbridge serve --data-dir /absolute/private/profile --collector /absolute/path/wokintosh_agent.py --mobile-port 0
+    fleetbridge status --data-dir /absolute/private/profile
+    fleetbridge stop --data-dir /absolute/private/profile
+    fleetbridge --version
+
+Development profiles publish nothing by default. `--mobile-port 0` selects an ephemeral port if publishing is explicitly enabled. Do not point experimental instances at live service data. `stop` is for standalone instances; launchd restarts a managed service. To unload the managed service deliberately, run `launchctl bootout gui/$(id -u)/dev.fleetbridge.service`; re-opening Wokintosh restores it. Uninstalling a client does not delete shared service data.
+
+Collector snapshots can also be read directly:
 
     python3 collector/wokintosh_agent.py snapshot --json
     ssh example-host '~/.local/bin/wokintosh-agent snapshot --json'
 
-Wokintosh bundles and installs this collector through its existing Machines settings. The executable name, observer markers, state paths and protocol version remain compatible with existing installations; they intentionally retain legacy Wokintosh identifiers during this structural extraction.
-
-Provider setup and limitations are documented in [Providers](docs/PROVIDERS.md). Installing hooks is an explicit operation. Snapshot polling does not install integrations.
-
-## Swift package
-
-FleetBridgeCore contains the existing portable models, status/review tracking, feed/pairing contracts, client transport, and layout/presentation helpers. CollectorResources contains the canonical collector as a SwiftPM resource for Mac packaging. Minimum platforms: macOS 14 and iOS/iPadOS 17; Swift tools 6.0, Swift 5 language mode. No dependency on either application or Sparkle.
-
-The existing 0.1.0 release retains its original CommandoreCore product and remains available through the old repository URL. The FleetBridge module/runtime work is on the development branch; a new immutable release will supply the renamed products.
-
-Existing consumers pin the original package release:
-
-    .package(url: "https://github.com/anandman/fleetbridge", exact: "0.1.0")
-
-For the development version, use the FleetBridgeCore product in clients, and CollectorResources in Mac distributions. Fresh mobile routes use the commandore URL scheme. The existing JSON wire identifiers and schemaVersion 1 remain unchanged.
-
-## Build and verify
-
-    swift test --scratch-path /private/tmp/commandore-core-build
-    python3 -m unittest discover -s collector/tests -v
-    python3 -m unittest discover -s script/tests -v
-    ./script/package.sh /private/tmp/commandore-collectors-dist
-
-The distribution contains the executable canonical collector and public notices. collector-manifest.json records the collector version and source/archive SHA-256 checksums. Core release 0.1.0 retains collector version 2.1.2; these are separate version lines.
-
-## Architecture and provenance
-
-Initially extracted from anandman/wokintosh at commit 8466f16b0fc8f8f3a2ae798313383f100ee82ac5. Original collector source SHA-256: 85bb8785fcd1824771834732dd99355c1e4bc3a38c17c7247a93544a42805a3b. Public attribution and licenses are retained.
-
-The portable package currently includes existing dashboard and phone layout helpers to keep this extraction mechanical. A later milestone adds a shared service here. Until then Wokintosh remains the collection/publishing/state authority. OSC 7501, Rex/Herdr/Collie adapters, notifications and conversational control are deferred.
-
-See [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+See [provider setup](docs/PROVIDERS.md), [LICENSE](LICENSE) and [third-party notices](THIRD_PARTY_NOTICES.md). Initially extracted from anandman/wokintosh at 8466f16b0fc8f8f3a2ae798313383f100ee82ac5. Canonical collector SHA-256: 85bb8785fcd1824771834732dd99355c1e4bc3a38c17c7247a93544a42805a3b.

@@ -20,6 +20,12 @@ public final class FleetBridgeClient:@unchecked Sendable {
         return value
     }
     public func snapshot()async throws->FleetBridgeSnapshot {try decodeSnapshot(await request("v1/state"))}
+    public func pairing()async throws->PhonePairing? {
+        try JSONDecoder().decode(PhonePairing?.self,from:await request("v1/pairing"))
+    }
+    public func rotateKey()async throws {
+        _ = try await request("v1/access-key",body:Data("{}".utf8))
+    }
     public func migrate(_ transfer:ServiceMigrationRequest)async throws->FleetBridgeSnapshot {
         try decodeSnapshot(await request("v1/migration",body:JSONEncoder().encode(transfer)))
     }

@@ -9,10 +9,12 @@ public struct ServiceArtifactManifest:Codable,Equatable,Sendable {
     public let protocolVersion:Int
     public let runtimeSHA256:String
     public let collectorSHA256:String
-    public init(version:String,protocolVersion:Int,runtimeSHA256:String,collectorSHA256:String) {
-        self.version=version;self.protocolVersion=protocolVersion;self.runtimeSHA256=runtimeSHA256;self.collectorSHA256=collectorSHA256
+    public let sourceRevision:String?
+    public init(version:String,protocolVersion:Int,runtimeSHA256:String,collectorSHA256:String,sourceRevision:String?=nil) {
+        self.version=version;self.protocolVersion=protocolVersion;self.runtimeSHA256=runtimeSHA256;self.collectorSHA256=collectorSHA256;self.sourceRevision=sourceRevision
     }
     public var isValid:Bool {
+        (sourceRevision==nil || sourceRevision!.range(of:"^[a-f0-9]{40,64}$",options:.regularExpression) != nil) &&
         version.range(of:"^[0-9]{1,6}\\.[0-9]{1,6}\\.[0-9]{1,6}$",options:.regularExpression) != nil &&
         [runtimeSHA256,collectorSHA256].allSatisfy{$0.range(of:"^[a-f0-9]{64}$",options:.regularExpression) != nil}
     }

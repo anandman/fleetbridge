@@ -43,6 +43,18 @@ import FleetBridgeCore
         XCTAssertEqual(phone.respond(to:try parse(packet(token:admin))).status,401)
         XCTAssertEqual(engine.state,before)
     }
+    func testOnlyAdminCanReadPairingOrRotateCredential()throws {
+        let engine=engine(),local=ServiceRouter(engine:engine,interface:.admin,token:admin),phone=ServiceRouter(engine:engine,interface:.mobile,token:mobile)
+        var rotations=0
+        local.pairingProvider={try PhonePairing(endpoint:"https://fixture.example.ts.net:9443/wokintosh/v1/widgets",token:self.mobile)}
+        local.onRotateKey={rotations+=1}
+        XCTAssertEqual(local.respond(to:try parse(packet("GET","/v1/pairing",token:mobile))).status,401)
+        XCTAssertEqual(phone.respond(to:try parse(packet("GET","/v1/pairing",token:mobile))).status,404)
+        XCTAssertEqual(local.respond(to:try parse(packet("GET","/v1/pairing",token:admin))).status,200)
+        XCTAssertEqual(local.respond(to:try parse(packet("POST","/v1/access-key",token:mobile,body:Data("{}".utf8)))).status,401)
+        XCTAssertEqual(local.respond(to:try parse(packet("POST","/v1/access-key",token:admin,body:Data("{}".utf8)))).status,200)
+        XCTAssertEqual(rotations,1)
+    }
     func testAuthenticatedPhoneFeedKeepsProtocolOne()throws {
         let engine=engine(),phone=ServiceRouter(engine:engine,interface:.mobile,token:mobile)
         let reply=phone.respond(to:try parse(packet(token:mobile)))

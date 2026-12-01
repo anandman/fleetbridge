@@ -65,6 +65,8 @@ public enum ServiceInterface:Sendable {case mobile,admin}
     private let token:String
     private let startedAt=Date()
     public var statusProvider:(()->ServiceStatus?)?
+    public var pairingProvider:(()throws->PhonePairing?)?
+    public var onRotateKey:(()throws->Void)?
     public var onMigration:((ServiceMigrationRequest)throws->Void)?
     public init(engine:AgentStateEngine,interface:ServiceInterface,token:String) {self.engine=engine;self.interface=interface;self.token=token}
     public func respond(to request:ServiceHTTPRequest,at now:Date=Date())->ServiceHTTPResult {
@@ -87,6 +89,14 @@ public enum ServiceInterface:Sendable {case mobile,admin}
                     return reply(200,"OK",try JSONEncoder().encode(status))
                 }
                 if ["GET","HEAD"].contains(request.method),request.path=="/v1/state" {return reply(200,"OK",try JSONEncoder().encode(engine.snapshot))}
+                if request.method=="GET",request.path=="/v1/pairing" {
+                    guard let pairingProvider else {throw FleetBridgeError.unavailable}
+                    return reply(200,"OK",try JSONEncoder().encode(pairingProvider()))
+                }
+                if request.method=="POST",request.path=="/v1/access-key" {
+                    guard let onRotateKey else {throw FleetBridgeError.unavailable}
+                    try onRotateKey();return reply(200,"OK")
+                }
                 if request.method=="POST",request.path=="/v1/migration" {
                     guard let onMigration else {throw FleetBridgeError.unavailable}
                     try onMigration(JSONDecoder().decode(ServiceMigrationRequest.self,from:request.body))
