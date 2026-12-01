@@ -1,6 +1,6 @@
 import Foundation
 
-public struct FeedStatus {
+public struct FeedStatus:Codable,Equatable,Sendable {
     public init(name: String, snapshot: Snapshot? = nil, error: String? = nil, refreshedAt: Date? = nil) {
         self.name=name; self.snapshot=snapshot; self.error=error; self.refreshedAt=refreshedAt
     }

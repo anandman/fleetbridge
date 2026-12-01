@@ -30,7 +30,7 @@ public struct AgentSession: Codable, Equatable, Sendable {
         if c.contains(.background),!(try c.decodeNil(forKey:.background)),background == nil,state != .needsAttention,state != .blocked {state = .unknown}
     }
 }
-public struct HostInfo: Codable, Equatable, Sendable { public var id: String; public var name: String; public var platform: String }
+public struct HostInfo: Codable, Equatable, Sendable { public var id: String; public var name: String; public var platform: String; public init(id:String,name:String,platform:String) {self.id=id;self.name=name;self.platform=platform} }
 public struct SystemReading: Codable, Equatable, Sendable {
     public var cpuPercent: Double?; public var memoryUsedBytes: UInt64?; public var memoryTotalBytes: UInt64?; public var diskFreeBytes: UInt64?; public var diskTotalBytes: UInt64?
     public var drives: [DriveReading]?
