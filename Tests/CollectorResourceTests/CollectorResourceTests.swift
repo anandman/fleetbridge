@@ -1,5 +1,5 @@
 import XCTest
-import CommandoreCore
+import FleetBridgeCore
 import CollectorResources
 
 final class CollectorResourceTests: XCTestCase {

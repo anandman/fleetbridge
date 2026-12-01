@@ -1,4 +1,4 @@
-# Commandore Core
+# FleetBridge
 
 Collectors and the shared Swift package used by [Wokintosh](https://github.com/anandman/wokintosh) and [Commandore](https://github.com/anandman/commandore).
 
@@ -17,13 +17,15 @@ Provider setup and limitations are documented in [Providers](docs/PROVIDERS.md).
 
 ## Swift package
 
-CommandoreCore contains the existing portable models, status/review tracking, feed/pairing contracts, client transport, and layout/presentation helpers. CollectorResources contains the canonical collector as a SwiftPM resource for Mac packaging. Minimum platforms: macOS 14 and iOS/iPadOS 17; Swift tools 6.0, Swift 5 language mode. No dependency on either application or Sparkle.
+FleetBridgeCore contains the existing portable models, status/review tracking, feed/pairing contracts, client transport, and layout/presentation helpers. CollectorResources contains the canonical collector as a SwiftPM resource for Mac packaging. Minimum platforms: macOS 14 and iOS/iPadOS 17; Swift tools 6.0, Swift 5 language mode. No dependency on either application or Sparkle.
 
-Consumers pin the package release:
+The existing 0.1.0 release retains its original CommandoreCore product and remains available through the old repository URL. The FleetBridge module/runtime work is on the development branch; a new immutable release will supply the renamed products.
 
-    .package(url: "https://github.com/anandman/commandore-core", exact: "0.1.0")
+Existing consumers pin the original package release:
 
-Use the CommandoreCore product in clients, and CollectorResources in Mac distributions. Fresh mobile routes use the commandore URL scheme. The existing JSON wire identifiers and schemaVersion 1 remain unchanged.
+    .package(url: "https://github.com/anandman/fleetbridge", exact: "0.1.0")
+
+For the development version, use the FleetBridgeCore product in clients, and CollectorResources in Mac distributions. Fresh mobile routes use the commandore URL scheme. The existing JSON wire identifiers and schemaVersion 1 remain unchanged.
 
 ## Build and verify
 
