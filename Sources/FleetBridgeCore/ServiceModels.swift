@@ -75,7 +75,11 @@ public struct FleetBridgeSnapshot:Codable,Equatable,Sendable {
     public let epoch:UUID
     public let versions:[String:UUID]
     public let state:FleetBridgeState
-    public init(state:FleetBridgeState,epoch:UUID,versions:[String:UUID]=[:]) {self.state=state;self.epoch=epoch;self.versions=versions}
+    public let authorityID:UUID?
+    public let sequence:UInt64?
+    public init(state:FleetBridgeState,epoch:UUID,versions:[String:UUID]=[:],authorityID:UUID?=nil,sequence:UInt64?=nil) {
+        self.state=state;self.epoch=epoch;self.versions=versions;self.authorityID=authorityID;self.sequence=sequence
+    }
 }
 
 public struct LocalAgentAction:Codable,Equatable,Sendable {
