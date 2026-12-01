@@ -56,7 +56,10 @@ public extension FleetBridgeSnapshot {
     func backgroundRevision(_ row:PublishedAgentRow,viewID:UUID)->String {
         let encoder=JSONEncoder();encoder.outputFormatting = .sortedKeys
         var background=row.session.background
-        if background != nil {for i in background!.tasks.indices {background!.tasks[i].observedAt=background!.tasks[i].updatedAt}}
+        if background != nil {
+            background?.foregroundObservedAt = nil
+            for i in background!.tasks.indices {background!.tasks[i].observedAt=background!.tasks[i].updatedAt}
+        }
         let evidence=(try? encoder.encode(background)).map{String(decoding:$0,as:UTF8.self)} ?? "none"
         return Self.digest("\(epoch)|\(viewID)|\(row.id)|\(row.connected)|\(evidence)|\(versions[row.id]?.uuidString ?? "initial")")
     }

@@ -34,12 +34,17 @@ public struct BackgroundTaskEvidence:Codable,Equatable,Sendable {
     public var version=1
     public var foregroundState:AgentState
     public var foregroundUpdatedAt:Date
+    public var foregroundObservedAt:Date?
     public var tasks:[BackgroundTask]
     public var incomplete:Bool?
     public init(foregroundState:AgentState,foregroundUpdatedAt:Date,tasks:[BackgroundTask],incomplete:Bool=false) {
         self.foregroundState=foregroundState;self.foregroundUpdatedAt=foregroundUpdatedAt;self.tasks=tasks;self.incomplete=incomplete
     }
-    public var isValid:Bool {version==1 && tasks.count<=64 && tasks.allSatisfy(\.isValid) && Set(tasks.map(\.id)).count==tasks.count && foregroundUpdatedAt.timeIntervalSince1970.isFinite}
+    public var isValid:Bool {
+        version == 1 && tasks.count <= 64 && tasks.allSatisfy(\.isValid) &&
+        Set(tasks.map(\.id)).count == tasks.count && foregroundUpdatedAt.timeIntervalSince1970.isFinite &&
+        (foregroundObservedAt.map { $0.timeIntervalSince1970.isFinite && $0 >= foregroundUpdatedAt } ?? true)
+    }
     public var activeTasks:[BackgroundTask] {tasks.filter{$0.status.isActive}}
     public var completionAt:Date {tasks.filter{$0.effectiveRole == .work}.map(\.updatedAt).reduce(foregroundUpdatedAt,max)}
 }
@@ -56,7 +61,8 @@ public extension AgentSession {
         if state == .blocked || goalBlocked == true || background.foregroundState == .blocked {value.state = .blocked;return value}
         if state == .needsAttention || background.foregroundState == .needsAttention || background.activeTasks.contains(where:{$0.status == .needsAttention}) {value.state = .needsAttention;return value}
         let active=background.activeTasks
-        if background.foregroundState == .working && (-60...1800).contains(now.timeIntervalSince(background.foregroundUpdatedAt)) {
+        let foregroundSeen = background.foregroundObservedAt ?? background.foregroundUpdatedAt
+        if background.foregroundState == .working && (-60...1800).contains(now.timeIntervalSince(foregroundSeen)) {
             value.state = .working;value.activity="Working"
         } else if active.contains(where:{$0.effectiveRole == .work && $0.isVerified(at:now)}) {
             value.state = .working;let count=active.filter{$0.effectiveRole == .work && $0.isVerified(at:now)}.count

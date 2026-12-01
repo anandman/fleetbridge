@@ -101,3 +101,17 @@ python3 -m unittest discover -s collector/tests -v
 The new fixtures cover App/CLI deduplication, IDE exclusion, lifecycle and approval matching, stale/malformed/unsafe evidence, no false completion, helper classification, metadata privacy, exact-session URLs, bounded reads, configuration preservation (including primitive values in JSONC), backups, Unicode safety, durable replay/deletion ordering, fork provenance, bounded locking and generated-plugin execution. The plugin harness supplies the documented SDK boundary and executes the real generated bridge and Python collector; it does not replace a live-provider test.
 
 Still unverified: real Antigravity hook loading/output handling, real OpenCode SDK loading and server lifecycle, exact minimum V2 version, full detached-task inventory, remote-session navigation on each device, and provider-specific helper behavior beyond explicit metadata. Keep both integrations labeled **Untested** until those checks are performed.
+
+
+## Rex OSC 7501 pilot on Linux
+
+The collector can read structured program status from a running local Rex server. Enable it on an individual collector host as the same user that runs Rex:
+
+    state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/wokintosh"
+    (umask 077 && mkdir -p "$state_dir" && printf 'enabled\n' > "$state_dir/rex-osc-7501" && chmod 600 "$state_dir/rex-osc-7501")
+
+Remove that marker to return to provider-only collection. Keep the existing hooks enabled. Rex must already be running, its CLI must be on the collector's PATH, and it must expose the terminal `program_status` and `process` methods. FleetBridge reads status without starting Rex, sending terminal input or capturing scrollback.
+
+A live Rex process must match a known provider session. Claude Code uses its validated PID registry. Antigravity CLI can match a conversation by an open presence lock. Codex needs its managed collector observer to see a new hook from that process after enabling the pilot. An unavailable, ambiguous or older status falls back to provider evidence. Explicit goal and manual blocks retain priority. OpenCode remains on its existing observer path.
+
+Provider-confirmed subagents stay associated with their parents and follow the list's existing helper filter. A named OSC record contributes to its verified parent as background work and inherits a provider task's kind if their IDs match. Separate Rex panes without provider parentage stay visible. OSC titles, messages, pane IDs and process details are excluded from snapshots and mobile feeds. The collector still emits schema version 1.

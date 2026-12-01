@@ -6,7 +6,7 @@ FleetBridge collects machine and coding-agent status and provides one shared age
 
 - **Service:** macOS 14+, Swift tools 6, Swift 5 language mode. One per-user LaunchAgent owns SSH connections, snapshots, review/manual-Blocked/background-role bookkeeping, independent Agent lists and private mobile publishing.
 - **Collectors:** Python 3.10+ standard library, macOS or Linux. Observe Claude Code, Codex, Antigravity and OpenCode plus CPU, RAM and disks. Antigravity/OpenCode remain Untested. Collector and hook identifiers stay compatible with existing installations; polling never installs hooks.
-- **Clients:** Wokintosh is the Mac dashboard. Commandore Alpha is the iPhone/iPad app and widgets. Both use the same state. Notifications, OSC 7501 and agent execution are future work.
+- **Clients:** Wokintosh is the Mac dashboard. Commandore Alpha is the iPhone/iPad app and widgets. Both use the same state. The optional Linux Rex adapter reads OSC 7501 status. Notifications and agent execution are future work.
 
 One backend carries the existing machine, Music and Calendar snapshot payloads. For this MVP, native Music/Calendar readers and permissions remain in Wokintosh on source Macs. Those source apps must keep running to refresh shared native data; quitting the display-side Wokintosh does not stop collection or Agent publishing. Remote music control is not implemented.
 
@@ -14,7 +14,7 @@ One backend carries the existing machine, Music and Calendar snapshot payloads. 
 
 `FleetBridgeCore` contains portable models, rendering/tracking, protocol-1 mobile contracts and clients. `FleetBridgeMacTransport` contains SSH/process/Python and explicit collector installation transport. `FleetBridgeRuntime` contains the authority, polling and HTTP service. `FleetBridgeHosting` installs and connects to the shared user service. `CollectorResources` contains the canonical Python collector. The `fleetbridge` executable is macOS-only; iOS clients depend only on Core.
 
-Clients pin an immutable FleetBridge revision or release from `https://github.com/anandman/fleetbridge.git`. Minimum iOS/iPadOS version is 17. The original 0.1.0 release retains its `CommandoreCore` product through the old repository URL redirect. Runtime 0.2.0 retains collector 2.1.2 and snapshot schemaVersion 1; these are separate version lines.
+Clients pin an immutable FleetBridge revision or release from `https://github.com/anandman/fleetbridge.git`. Minimum iOS/iPadOS version is 17. The original 0.1.0 release retains its `CommandoreCore` product through the old repository URL redirect. FleetBridge 0.2.1 bundles collector 2.1.3. The collector snapshot and mobile protocols remain version 1.
 
 ## Automatic installation
 
@@ -57,4 +57,4 @@ Collector snapshots can also be read directly:
     python3 collector/wokintosh_agent.py snapshot --json
     ssh example-host '~/.local/bin/wokintosh-agent snapshot --json'
 
-See [provider setup](docs/PROVIDERS.md), [LICENSE](LICENSE) and [third-party notices](THIRD_PARTY_NOTICES.md). Initially extracted from anandman/wokintosh at 8466f16b0fc8f8f3a2ae798313383f100ee82ac5. Canonical collector SHA-256: 85bb8785fcd1824771834732dd99355c1e4bc3a38c17c7247a93544a42805a3b.
+See [provider setup](docs/PROVIDERS.md), [LICENSE](LICENSE) and [third-party notices](THIRD_PARTY_NOTICES.md). Initially extracted from anandman/wokintosh at 8466f16b0fc8f8f3a2ae798313383f100ee82ac5. The collector archive includes a SHA-256 manifest.

@@ -19,7 +19,7 @@ def package(output):
     with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as result:
         entries = [("wokintosh-agent", source, 0o755)]
         entries += [(name, (root / name).read_bytes(), 0o644)
-                    for name in ("README.md", "LICENSE", "THIRD_PARTY_NOTICES.md")]
+                    for name in ("README.md", "LICENSE", "THIRD_PARTY_NOTICES.md", "docs/PROVIDERS.md")]
         for name, data, mode in entries:
             member = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
             member.create_system = 3
@@ -27,7 +27,7 @@ def package(output):
             member.compress_type = zipfile.ZIP_DEFLATED
             result.writestr(member, data)
     manifest = {"format": "dev.commandore.collectors", "version": 1,
-                "coreVersion": "0.2.0", "collectorVersion": version,
+                "coreVersion": "0.2.1", "collectorVersion": version,
                 "sha256": hashlib.sha256(source).hexdigest(),
                 "archive": archive.name,
                 "archiveSHA256": hashlib.sha256(archive.read_bytes()).hexdigest()}
