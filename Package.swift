@@ -18,7 +18,7 @@ let package = Package(
         .target(name: "FleetBridgeMacTransport", dependencies: ["FleetBridgeCore"]),
         .target(name: "CollectorResources", path: "collector", exclude: ["tests"],
                 sources: ["CollectorResources.swift"], resources: [.copy("wokintosh_agent.py")]),
-        .testTarget(name: "FleetBridgeHostingTests", dependencies: ["FleetBridgeCore", "FleetBridgeMacTransport", "FleetBridgeHosting"]),
+        .testTarget(name: "FleetBridgeHostingTests", dependencies: ["FleetBridgeCore", "FleetBridgeMacTransport", "FleetBridgeHosting", "FleetBridgeRuntime"]),
         .testTarget(name: "FleetBridgeCoreTests", dependencies: ["FleetBridgeCore"]),
         .testTarget(name: "FleetBridgeMacTransportTests", dependencies: ["FleetBridgeCore", "FleetBridgeMacTransport"]),
         .testTarget(name: "FleetBridgeRuntimeTests", dependencies: ["FleetBridgeCore", "FleetBridgeRuntime"]),

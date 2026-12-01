@@ -41,6 +41,19 @@ import FleetBridgeMacTransport
         let object=try XCTUnwrap(PropertyListSerialization.propertyList(from:plist,format:nil) as? [String:Any])
         XCTAssertEqual(object["KeepAlive"] as? Bool,true);XCTAssertEqual(object["RunAtLoad"] as? Bool,true)
     }
+    func testConcurrentWaiterOutlastsHealthyDelayedInstallation()async throws {
+        let root=try root(),launcher=Launcher(),artifact=try artifact(root)
+        var healthChecks=0
+        let installer=ServiceInstaller(root:root.appendingPathComponent("installation"),launchAgentURL:root.appendingPathComponent("agents/service.plist"),launcher:launcher,verifySignature:{_ in},health:{_,_ in
+            healthChecks+=1
+            if healthChecks==1 {try await Task.sleep(for:.seconds(6))}
+            return true
+        })
+        async let first=installer.ensureInstalled(artifact)
+        async let second=installer.ensureInstalled(artifact)
+        let both=try await [first,second]
+        XCTAssertEqual(both[0].directory,both[1].directory);XCTAssertEqual(launcher.starts,1)
+    }
     func testInstallsFromSeparateBundleCodeAndResources()async throws {
         let root=try root(),launcher=Launcher(),resources=try artifact(root)
         let helper=root.appendingPathComponent("Helpers/fleetbridge")

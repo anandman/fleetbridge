@@ -50,20 +50,18 @@ import FleetBridgeMacTransport
     /// the existing service and never writes its stale layout over it.
     public func migrateIfNeeded(_ makeBootstrap:()throws->ServiceBootstrap)async throws->FleetBridgeSnapshot {
         let lockDirectory=root.appendingPathComponent("migration",isDirectory:true)
-        var migrationLock:ServiceInstanceLock?
-        for attempt in 0..<100 {
-            do {migrationLock=try ServiceInstanceLock(directory:lockDirectory);break}
-            catch {if attempt==99 {throw error};try await Task.sleep(for:.milliseconds(50))}
-        }
-        guard let migrationLock else {throw FleetBridgeError.unavailable}
+        let migrationLock=try await acquireLock(in:lockDirectory)
         defer {withExtendedLifetime(migrationLock) {}}
         let client=try await client(),snapshot=try await client.snapshot()
         let path=dataDirectory.appendingPathComponent("bootstrap.json")
         if let receipt=snapshot.state.migration {
+            // A durable receipt means authority moved, not necessarily that the
+            // mobile bind succeeded. Repeat activation before completing handoff.
+            let activated=try await client.migrate(ServiceMigrationRequest(id:receipt.id,sourceDigest:receipt.sourceDigest))
             if let data=try ServicePrivateFiles.read(path,maximumBytes:64*1024*1024),
                let transfer=try? JSONDecoder().decode(ServiceBootstrap.self,from:data),
                transfer.id==receipt.id,transfer.sourceDigest==receipt.sourceDigest {try? FileManager.default.removeItem(at:path)}
-            return snapshot
+            return activated
         }
         let transfer:ServiceBootstrap
         if let saved=try ServicePrivateFiles.read(path,maximumBytes:64*1024*1024) {transfer=try JSONDecoder().decode(ServiceBootstrap.self,from:saved)}
@@ -79,12 +77,7 @@ import FleetBridgeMacTransport
     }
     public func ensureInstalled(_ bundled:ServiceArtifact)async throws->ServiceArtifact {
         try ServicePrivateFiles.prepareDirectory(root)
-        var installationLock:ServiceInstanceLock?
-        for attempt in 0..<100 {
-            do {installationLock=try ServiceInstanceLock(directory:root);break}
-            catch {if attempt==99 {throw error};try await Task.sleep(for:.milliseconds(50))}
-        }
-        guard let installationLock else {throw FleetBridgeError.unavailable}
+        let installationLock=try await acquireLock(in:root)
         defer {withExtendedLifetime(installationLock) {}}
         // Validate the supplied signed bundle even if a newer service will be
         // reused. A corrupt candidate must never change a working installation.
@@ -145,8 +138,17 @@ import FleetBridgeMacTransport
         let artifact=try ServiceArtifact(directory:root.appendingPathComponent("versions/"+manifest.installationName))
         guard artifact.manifest==manifest else {throw FleetBridgeError.invalid};return artifact
     }
+    private func acquireLock(in directory:URL)async throws->ServiceInstanceLock {
+        let clock=ContinuousClock(),deadline=ContinuousClock.now.advanced(by:.seconds(180))
+        while clock.now<deadline {
+            do {return try ServiceInstanceLock(directory:directory)}
+            catch ServiceLockError.busy {try await Task.sleep(for:.milliseconds(50))}
+        }
+        throw FleetBridgeError.unavailable
+    }
     private func waitForHealth(_ manifest:ServiceArtifactManifest)async throws {
-        for _ in 0..<50 {
+        let clock=ContinuousClock(),deadline=ContinuousClock.now.advanced(by:.seconds(10))
+        while clock.now<deadline {
             if (try? await health(dataDirectory,manifest))==true {return}
             try await Task.sleep(for:.milliseconds(200))
         }

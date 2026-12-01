@@ -1,6 +1,7 @@
 import Foundation
 import Dispatch
 import Darwin
+import Security
 import FleetBridgeCore
 import FleetBridgeMacTransport
 import FleetBridgeRuntime
@@ -66,7 +67,12 @@ private final class SignalWaiter:@unchecked Sendable {
         if let file=options["--mobile-token-file"] {
             guard file.hasPrefix("/") else {throw UsageError()}
             credentials=FileServiceCredentials(url:URL(fileURLWithPath:file))
-        } else {credentials=KeychainServiceCredentials()}
+        } else {
+            // This process has no credential UI. Legacy macOS Keychain requests
+            // must fail promptly while locked so collection/admin stay usable.
+            SecKeychainSetUserInteractionAllowed(false)
+            credentials=KeychainServiceCredentials()
+        }
         let runtime=try ServiceRuntime(directory:directory,collector:URL(fileURLWithPath:collectorPath),mobilePort:port,pollInterval:interval,credentials:credentials)
         do {
             try await runtime.start()

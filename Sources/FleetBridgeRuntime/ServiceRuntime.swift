@@ -21,6 +21,8 @@ import FleetBridgeMacTransport
     private var networking:Task<Void,Error>?
     private var shuttingDown=false
     private var connectionProblem:String?
+    private var recoveryTask:Task<Void,Never>?
+    private let recoveryInterval:TimeInterval
     public init(directory:URL,collector:URL,mobilePort:UInt16=8787,pollInterval:TimeInterval=8,credentials:any ServiceCredentials=KeychainServiceCredentials())throws {
         self.directory=directory.standardizedFileURL
         instanceLock=try ServiceInstanceLock(directory:self.directory)
@@ -29,7 +31,7 @@ import FleetBridgeMacTransport
         for key in state.feeds.keys {if state.feeds[key]?.error==nil {state.feeds[key]?.error="Waiting for collector refresh"}}
         let persistence=store
         engine=AgentStateEngine(state:state,persist:{try persistence.save($0)})
-        self.credentials=credentials;requestedMobilePort=mobilePort
+        self.credentials=credentials;requestedMobilePort=mobilePort;recoveryInterval=max(0.1,min(8,pollInterval))
         adminToken=try ServicePrivateFiles.randomToken()
         polling=ServicePolling(engine:engine,collector:collector,interval:pollInterval)
     }
@@ -62,11 +64,26 @@ import FleetBridgeMacTransport
             return await self.adminRequest(request,router:router)
         }
         adminServer=server;adminPort=try await server.start()
-        try await synchronizeMobile(createIfMissing:false)
+        do {try await synchronizeMobile(createIfMissing:false)}
+        catch {connectionProblem="Private publishing could not be started"}
         try saveRegistry();polling.start()
+        recoveryTask=Task { [weak self] in
+            while !Task.isCancelled {
+                guard let interval=self?.recoveryInterval else {return}
+                do {try await Task.sleep(for:.seconds(interval))} catch {return}
+                guard let self,!self.shuttingDown else {return}
+                if self.engine.state.configuration.publishing.enabled && (self.mobileServer==nil || self.connectionProblem != nil) {
+                    do {
+                        try await self.synchronizeMobile(createIfMissing:false)
+                        _ = try self.engine.feed();try self.saveRegistry()
+                    } catch {self.connectionProblem="Private publishing could not be started"}
+                }
+            }
+        }
     }
     public func shutdown()async {
         guard !shuttingDown else {return};shuttingDown=true
+        let recovery=recoveryTask;recoveryTask=nil;recovery?.cancel();await recovery?.value
         if let networking {_ = try? await networking.value}
         if let server=adminServer {await server.stop()};adminServer=nil
         if let server=mobileServer {await server.stop()};mobileServer=nil
@@ -78,10 +95,13 @@ import FleetBridgeMacTransport
     }
     private func adminRequest(_ request:ServiceHTTPRequest,router:ServiceRouter)async->ServiceHTTPResult {
         guard !shuttingDown else {return ServiceHTTPResult(status:503,message:"Unavailable")}
+        let wasPublishing=engine.state.configuration.publishing.enabled
         let reply=router.respond(to:request)
         if reply.status==200,request.method=="POST",["/v1/configuration","/v1/migration","/v1/access-key"].contains(request.path) {
             do {
-                try await synchronizeMobile(createIfMissing:true)
+                let firstEnable=request.path=="/v1/configuration" && !wasPublishing && engine.state.configuration.publishing.enabled
+                try await synchronizeMobile(createIfMissing:firstEnable)
+                if engine.state.configuration.publishing.enabled {_ = try engine.feed()}
                 try saveRegistry()
                 if request.path=="/v1/migration" {try? FileManager.default.removeItem(at:directory.appendingPathComponent("bootstrap.json"))}
                 return ServiceHTTPResult(status:200,message:"OK",body:try JSONEncoder().encode(engine.snapshot))
@@ -118,7 +138,10 @@ import FleetBridgeMacTransport
             guard let self else {return ServiceHTTPResult(status:503,message:"Unavailable")}
             return await self.mobileRequest(request,router:router)
         }
-        mobileServer=server;mobilePort=try await server.start();runningMobileToken=token;connectionProblem=nil
+        do {
+            let port=try await server.start()
+            mobileServer=server;mobilePort=port;runningMobileToken=token;connectionProblem=nil
+        } catch {await server.stop();throw error}
     }
     private func mobileRequest(_ request:ServiceHTTPRequest,router:ServiceRouter)->ServiceHTTPResult {
         guard !shuttingDown else {return ServiceHTTPResult(status:503,message:"Unavailable")}

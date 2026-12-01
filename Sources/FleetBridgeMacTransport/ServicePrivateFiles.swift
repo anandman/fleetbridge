@@ -53,6 +53,11 @@ public enum ServicePrivateFiles {
     private static func error()->POSIXError {POSIXError(POSIXErrorCode(rawValue:errno) ?? .EIO)}
 }
 
+public enum ServiceLockError:Error,LocalizedError {
+    case busy
+    public var errorDescription:String? {"FleetBridge is already running or another installation is in progress."}
+}
+
 public final class ServiceInstanceLock {
     private var descriptor:Int32 = -1
     public init(directory:URL)throws {
@@ -61,7 +66,10 @@ public final class ServiceInstanceLock {
         guard fd>=0 else {throw FleetBridgeError.unavailable}
         do {
             var info=stat();guard fstat(fd,&info)==0 else {throw FleetBridgeError.unavailable};try ServicePrivateFiles.check(info)
-            guard flock(fd,LOCK_EX|LOCK_NB)==0 else {throw FleetBridgeError.unavailable}
+            guard flock(fd,LOCK_EX|LOCK_NB)==0 else {
+                if errno==EWOULDBLOCK {throw ServiceLockError.busy}
+                throw POSIXError(POSIXErrorCode(rawValue:errno) ?? .EIO)
+            }
             descriptor=fd
         } catch {Darwin.close(fd);throw error}
     }
