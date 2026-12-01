@@ -62,6 +62,9 @@ import FleetBridgeRuntime
         try await runtime.start()
         let client=try client(root)
         let status=try await client.status();XCTAssertNotNil(status.problem)
+        var config=runtime.engine.state.configuration;config.views[0].name="Saved while publishing recovers"
+        let saved=try await client.configure(config,expectedRevision:config.revision)
+        XCTAssertEqual(saved.state.configuration.views[0].name,"Saved while publishing recovers")
         try await waitForCollection(runtime)
         await broker.stop()
         for _ in 0..<60 {

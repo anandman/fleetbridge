@@ -105,7 +105,15 @@ import FleetBridgeMacTransport
                 try saveRegistry()
                 if request.path=="/v1/migration" {try? FileManager.default.removeItem(at:directory.appendingPathComponent("bootstrap.json"))}
                 return ServiceHTTPResult(status:200,message:"OK",body:try JSONEncoder().encode(engine.snapshot))
-            } catch {connectionProblem="Private publishing could not be started";return ServiceHTTPResult(status:503,message:"Settings Saved; Publishing Unavailable")}
+            } catch {
+                connectionProblem="Private publishing could not be started"
+                // Configuration is a durable transaction; publishing readiness is
+                // separate. Migration/key activation still require a ready feed.
+                if request.path=="/v1/configuration",let body=try? JSONEncoder().encode(engine.snapshot) {
+                    return ServiceHTTPResult(status:200,message:"OK",body:body)
+                }
+                return ServiceHTTPResult(status:503,message:"Publishing Unavailable")
+            }
         }
         return reply
     }
