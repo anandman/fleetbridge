@@ -1,0 +1,67 @@
+import Foundation
+import FleetBridgeCore
+import FleetBridgeMacTransport
+
+@MainActor public final class ServicePolling {
+    private struct Request:Sendable {let id:String;let name:String;let executable:String;let arguments:[String];let machine:RemoteHost?}
+    private struct Result:Sendable {let request:Request;let snapshot:Snapshot?;let error:String?}
+    private let engine:AgentStateEngine
+    private let collector:URL
+    private let interval:TimeInterval
+    private let python=LocalPythonDiscovery()
+    private var task:Task<Void,Never>?
+    public private(set) var lastPollAt:Date?
+    public private(set) var problem:String?
+    public init(engine:AgentStateEngine,collector:URL,interval:TimeInterval=8) {self.engine=engine;self.collector=collector;self.interval=max(0.1,min(3600,interval))}
+    public func start() {
+        guard task==nil else {return}
+        task=Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self else {return}
+                await self.poll()
+                do {try await Task.sleep(for:.seconds(self.interval))} catch {return}
+            }
+        }
+    }
+    public func stop()async {let current=task;task=nil;current?.cancel();await current?.value}
+    private func poll()async {
+        var feeds=engine.state.feeds
+        var requests:[Request]=[]
+        if let executable=await python.path() {
+            requests.append(Request(id:"local",name:"This Mac",executable:executable,arguments:[collector.path,"snapshot","--json"],machine:nil))
+        } else {
+            var feed=feeds["local"] ?? FeedStatus(name:"This Mac")
+            feed.error="Python 3.10 or later is unavailable";feed.refreshedAt=Date();feeds["local"]=feed
+        }
+        for host in engine.state.configuration.machines where host.enabled {
+            guard let arguments=RemoteCommand.arguments(destination:host.destination,collectorPath:host.collectorPath) else {continue}
+            requests.append(Request(id:host.id.uuidString,name:host.name,executable:"/usr/bin/ssh",arguments:arguments,machine:host))
+        }
+        await withTaskGroup(of:Result.self) {group in
+            for request in requests {
+                group.addTask {
+                    do {
+                        let snapshot=try await Task.detached(priority:.utility) {
+                            try Snapshot.decode(CommandRunner.run(request.executable,arguments:request.arguments,timeout:12))
+                        }.value
+                        return Result(request:request,snapshot:snapshot,error:nil)
+                    } catch {return Result(request:request,snapshot:nil,error:error.localizedDescription)}
+                }
+            }
+            for await result in group {
+                guard !Task.isCancelled else {continue}
+                if let machine=result.request.machine,!engine.state.configuration.machines.contains(machine) {continue}
+                if let snapshot=result.snapshot {feeds[result.request.id]=FeedStatus(name:result.request.name,snapshot:snapshot,refreshedAt:Date())}
+                else {
+                    var retained=feeds[result.request.id] ?? FeedStatus(name:result.request.name)
+                    retained.error=result.error ?? "Collector unavailable";retained.refreshedAt=Date();feeds[result.request.id]=retained
+                }
+            }
+        }
+        guard !Task.isCancelled else {return}
+        let allowed=Set(engine.state.configuration.machines.filter(\.enabled).map{$0.id.uuidString}).union(["local"])
+        feeds=feeds.filter{allowed.contains($0.key)}
+        do {try engine.ingest(feeds,at:Date());lastPollAt=Date();problem=nil}
+        catch {problem="Collector state could not be saved"}
+    }
+}

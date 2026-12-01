@@ -1,0 +1,239 @@
+"""Real-process tests; explicitly supply a built FLEETBRIDGE_TEST_BINARY."""
+import datetime as dt
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+import urllib.error
+import urllib.request
+import uuid
+
+
+def stamp():
+    return dt.datetime.now(dt.timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+class ServiceProcessTests(unittest.TestCase):
+    def setUp(self):
+        self.binary = Path(os.environ["FLEETBRIDGE_TEST_BINARY"])
+        self.assertTrue(self.binary.is_file(), "Build the fleetbridge executable first")
+        self.temporary = tempfile.TemporaryDirectory(prefix="fleetbridge-process-")
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        self.root.chmod(0o700)
+        self.profile = self.root / "profile"
+        self.profile.mkdir(mode=0o700)
+        self.mobile = "A" * 43
+        self.token_file = self.profile / "fixture-mobile-token"
+        self.write_private(self.token_file, self.mobile)
+        view = str(uuid.uuid4())
+        configuration = {"revision": str(uuid.uuid4()), "fleetViewID": view, "machines": [],
+            "views": [{"id": view, "name": "Fleet", "showFinished": False, "showHelpers": False,
+                       "doneCollapseInterval": "untilReviewed", "published": True}],
+            "publishing": {"publisherID": str(uuid.uuid4()), "enabled": True,
+                "endpoint": "https://fixture.example.ts.net:9443/wokintosh/v1/widgets", "allowAgentControls": True}}
+        state = {"version": 1, "configuration": configuration, "feeds": {}, "completions": {},
+                 "blockedSessions": {}, "reportedBlockedSessions": {}, "backgroundRoles": {"choices": []}}
+        self.write_private(self.profile / "state.json", json.dumps(state))
+        self.mode = self.root / "mode.json"
+        self.change_state("working")
+        self.collector = self.root / "fixture_collector.py"
+        self.collector.write_text("""import datetime as d,json,pathlib
+root=pathlib.Path(__file__).parent
+now=d.datetime.now(d.timezone.utc)
+def iso(value): return value.isoformat(timespec='milliseconds').replace('+00:00','Z')
+mode=json.loads((root/'mode.json').read_text())
+count=root/'counter'
+count.write_text(str((int(count.read_text()) if count.exists() else 0)+1))
+shared={'version':1,'generatedAt':iso(now),
+ 'music':{'available':True,'updatedAt':iso(now),'status':'Paused','title':'Fixture song','artist':'Fixture artist','album':'Fixture album','isPlaying':False,'position':12,'duration':120},
+ 'calendar':{'available':True,'updatedAt':iso(now),'status':'Upcoming','calendars':[{'id':'fixture-calendar','title':'Fixture calendar','sourceTitle':'Fixture'}],
+ 'events':[{'id':'fixture-event','title':'Fixture event','startDate':iso(now+d.timedelta(hours=1)),'endDate':iso(now+d.timedelta(hours=2)),'isAllDay':False,'calendarID':'fixture-calendar','calendarTitle':'Fixture calendar'}]}}
+print(json.dumps({'schemaVersion':1,'host':{'id':'machine','name':'Fixture Mac','platform':'macos'},'generatedAt':iso(now),
+ 'sessions':[{'id':'fixture','provider':'codex','title':'Fixture task','project':'/fixtures/demo','state':mode['state'],'updatedAt':mode['updatedAt']}],
+ 'system':{'cpuPercent':42},'sharedSources':shared}))
+""")
+        self.process = None
+        self.registry = None
+        self.addCleanup(self.stop)
+
+    def write_private(self, path, content):
+        path.write_text(content)
+        path.chmod(0o600)
+
+    def change_state(self, state):
+        self.mode.write_text(json.dumps({"state": state, "updatedAt": stamp()}))
+
+    def arguments(self, binary=None):
+        return [str(binary or self.binary), "serve", "--data-dir", str(self.profile),
+                "--collector", str(self.collector), "--mobile-token-file", str(self.token_file),
+                "--mobile-port", "0", "--poll-interval", "0.2"]
+
+    def start(self, binary=None):
+        self.output = (self.root / ("service-" + str(uuid.uuid4()) + ".log")).open("wb")
+        self.process = subprocess.Popen(self.arguments(binary), stdout=self.output, stderr=subprocess.STDOUT,
+                                        start_new_session=True)
+        self.wait(lambda: self.load_registry(), "service registry")
+        self.wait(lambda: self.feed()[1]["widgets"][0]["payload"]["rows"], "initial source snapshot")
+
+    def stop(self):
+        if self.process is not None:
+            self.process.terminate()
+            try:
+                self.process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+                self.process.wait(timeout=3)
+            self.process = None
+        if getattr(self, "output", None):
+            self.output.close()
+
+    def load_registry(self):
+        path = self.profile / "service.json"
+        if not path.exists():
+            return False
+        value = json.loads(path.read_text())
+        if value.get("mobilePort"):
+            self.registry = value
+            return True
+        return False
+
+    def wait(self, predicate, label, timeout=10):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self.process is not None and self.process.poll() is not None:
+                self.fail("fleetbridge exited while waiting for " + label)
+            try:
+                value = predicate()
+                if value:
+                    return value
+            except (OSError, KeyError, IndexError, json.JSONDecodeError):
+                pass
+            time.sleep(0.05)
+        self.fail("Timed out waiting for " + label)
+
+    def request(self, port, path, token, body=None):
+        data = json.dumps(body).encode() if body is not None else None
+        request = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=data,
+            headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(request, timeout=3) as response:
+                return response.status, json.load(response)
+        except urllib.error.HTTPError as error:
+            return error.code, json.load(error)
+
+    def feed(self):
+        return self.request(self.registry["mobilePort"], "/wokintosh/v1/widgets", self.mobile)
+
+    def test_feed_updates_after_a_short_lived_client_exits(self):
+        self.start()
+        first = self.feed()[1]["widgets"][0]["payload"]["sourceObservedAt"]
+        code = "import urllib.request; r=urllib.request.Request('http://127.0.0.1:'+__import__('sys').argv[1]+'/wokintosh/v1/widgets',headers={'Authorization':'Bearer '+'A'*43}); print(urllib.request.urlopen(r).status)"
+        client = subprocess.run([sys.executable, "-c", code, str(self.registry["mobilePort"])],
+                                check=True, capture_output=True, text=True, timeout=5)
+        self.assertEqual(client.stdout.strip(), "200")
+        self.wait(lambda: self.feed()[1]["widgets"][0]["payload"]["sourceObservedAt"] > first,
+                  "another collection after client exit")
+        self.assertIsNone(self.process.poll())
+
+    def test_restart_preserves_view_and_review_receipt(self):
+        self.start()
+        before = self.feed()[1]
+        view_id = before["widgets"][0]["id"]
+        self.change_state("finished")
+        def completed():
+            feed = self.feed()[1]
+            return feed if feed["widgets"][0]["payload"]["doneCount"] == 1 else None
+        feed = self.wait(completed, "Done notice")
+        row = feed["widgets"][0]["payload"]["rows"][0]
+        command = {"version": 1, "id": str(uuid.uuid4()), "issuedAt": stamp(),
+                   "publisherID": feed["publisherID"], "widgetID": view_id,
+                   "rowID": "7:machine5:codex7:fixture", "action": "reviewDone", "revision": row["controls"]["revision"]}
+        status, updated = self.request(self.registry["mobilePort"], "/wokintosh/v1/agent-actions", self.mobile, command)
+        self.assertEqual(status, 200)
+        self.assertEqual(updated["widgets"][0]["payload"]["doneCount"], 0)
+        self.stop()
+        self.start_without_row_wait()
+        after = self.wait(lambda: self.feed()[1], "restarted feed")
+        self.assertEqual(after["publisherID"], before["publisherID"])
+        self.assertEqual(after["widgets"][0]["id"], view_id)
+        self.assertEqual(after["widgets"][0]["payload"]["doneCount"], 0)
+
+    def start_without_row_wait(self):
+        self.output = (self.root / "restart.log").open("wb")
+        self.process = subprocess.Popen(self.arguments(), stdout=self.output, stderr=subprocess.STDOUT, start_new_session=True)
+        self.wait(lambda: self.load_registry(), "restarted registry")
+
+    def test_admin_boundary_preserves_existing_music_and_calendar(self):
+        self.start()
+        status, _ = self.request(self.registry["adminPort"], "/v1/state", self.mobile)
+        self.assertEqual(status, 401)
+        status, _ = self.request(self.registry["mobilePort"], "/v1/state", self.mobile)
+        self.assertEqual(status, 404)
+        status, snapshot = self.request(self.registry["adminPort"], "/v1/state", self.registry["adminToken"])
+        self.assertEqual(status, 200)
+        source = snapshot["state"]["feeds"]["local"]["snapshot"]
+        self.assertEqual(source["system"]["cpuPercent"], 42)
+        self.assertEqual(source["sharedSources"]["music"]["title"], "Fixture song")
+        self.assertEqual(source["sharedSources"]["calendar"]["events"][0]["title"], "Fixture event")
+
+    def test_handoff_retries_after_acknowledgement_without_overwriting_new_state(self):
+        self.start()
+        _, snapshot = self.request(self.registry["adminPort"], "/v1/state", self.registry["adminToken"])
+        source = snapshot["state"]
+        transfer_id = str(uuid.uuid4())
+        digest = "a" * 64
+        bootstrap = {"id": transfer_id, "sourceDigest": digest, "state": source, "mobileToken": self.mobile}
+        path = self.profile / "bootstrap.json"
+        path.write_text(json.dumps(bootstrap))
+        path.chmod(0o600)
+        request = {"id": transfer_id, "sourceDigest": digest}
+        status, imported = self.request(self.registry["adminPort"], "/v1/migration", self.registry["adminToken"], request)
+        self.assertEqual(status, 200)
+        self.assertFalse(path.exists())
+        self.assertEqual(imported["state"]["configuration"]["publishing"]["publisherID"], source["configuration"]["publishing"]["publisherID"])
+        config = imported["state"]["configuration"]
+        config["views"][0]["name"] = "Independent name"
+        status, _ = self.request(self.registry["adminPort"], "/v1/configuration", self.registry["adminToken"],
+                                 {"expectedRevision": config["revision"], "configuration": config})
+        self.assertEqual(status, 200)
+        status, retried = self.request(self.registry["adminPort"], "/v1/migration", self.registry["adminToken"], request)
+        self.assertEqual(status, 200)
+        self.assertEqual(retried["state"]["configuration"]["views"][0]["name"], "Independent name")
+        self.assertEqual(self.feed()[0], 200)
+
+    def test_second_process_cannot_take_over_the_same_profile(self):
+        self.start()
+        identity = self.registry["instanceID"]
+        second = subprocess.run(self.arguments(), capture_output=True, text=True, timeout=5)
+        self.assertNotEqual(second.returncode, 0)
+        self.assertNotIn(self.registry["adminToken"], second.stdout + second.stderr)
+        self.assertEqual(self.feed()[0], 200)
+        self.load_registry()
+        self.assertEqual(self.registry["instanceID"], identity)
+
+    def test_status_command_hides_credentials(self):
+        self.start()
+        command = subprocess.run([str(self.binary), "status", "--data-dir", str(self.profile)],
+                                 capture_output=True, text=True, timeout=5)
+        self.assertEqual(command.returncode, 0)
+        self.assertNotIn(self.mobile, command.stdout)
+        self.assertNotIn(self.registry["adminToken"], command.stdout)
+        self.assertEqual(json.loads(command.stdout)["protocolVersion"], 1)
+
+    def test_extracted_runtime_runs_without_its_build_tree(self):
+        distribution = self.root / "distribution"
+        distribution.mkdir()
+        binary = distribution / "fleetbridge"
+        shutil.copy2(self.binary, binary)
+        self.start(binary)
+        self.assertEqual(self.feed()[1]["widgets"][0]["payload"]["rows"][0]["session"]["title"], "Fixture task")
+
+
+if __name__ == "__main__":
+    unittest.main()
