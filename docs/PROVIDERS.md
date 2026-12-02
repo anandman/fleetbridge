@@ -103,15 +103,14 @@ The new fixtures cover App/CLI deduplication, IDE exclusion, lifecycle and appro
 Still unverified: real Antigravity hook loading/output handling, real OpenCode SDK loading and server lifecycle, exact minimum V2 version, full detached-task inventory, remote-session navigation on each device, and provider-specific helper behavior beyond explicit metadata. Keep both integrations labeled **Untested** until those checks are performed.
 
 
-## Rex OSC 7501 pilot on Linux
+## Rex OSC 7501 on Mac and Linux
 
-The collector can read structured program status from a running local Rex server. Enable it on an individual collector host as the same user that runs Rex:
+The collector automatically checks for an already running local Rex server. On Linux it looks for the Rex CLI on PATH. On Mac it also finds the CLI bundled with Rex.app in Applications. FleetBridge queries the terminal program status and process methods without starting Rex, sending input or capturing scrollback. When Rex is unavailable, hook and transcript collection continues.
 
-    state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/wokintosh"
-    (umask 077 && mkdir -p "$state_dir" && printf 'enabled\n' > "$state_dir/rex-osc-7501" && chmod 600 "$state_dir/rex-osc-7501")
+Claude Code uses its validated live process registry. Codex uses a writable rollout associated with the foreground Codex process or a child Codex app server. A verified hook association can supply the identity when a rollout descriptor is unavailable. A first rollout-only match waits for a fresh terminal report so it cannot apply a previous thread’s status. Ambiguous, stale or contradictory observations fall back to provider evidence. Antigravity CLI can match an open presence lock on Linux. OpenCode continues using its existing observer.
 
-Remove that marker to return to provider-only collection. Keep the existing hooks enabled. Rex must already be running, its CLI must be on the collector's PATH, and it must expose the terminal `program_status` and `process` methods. FleetBridge reads status without starting Rex, sending terminal input or capturing scrollback.
+Provider-confirmed subagents follow the list's helper filter. Named terminal records contribute to the verified parent's background work. Explicit goal and manual blocks retain priority. Idle terminal reports preserve a known Done receipt.
 
-A live Rex process must match a known provider session. Claude Code uses its validated PID registry. Antigravity CLI can match a conversation by an open presence lock. Codex needs its managed collector observer to see a new hook from that process after enabling the pilot. An unavailable, ambiguous or older status falls back to provider evidence. Explicit goal and manual blocks retain priority. OpenCode remains on its existing observer path.
+To disable discovery, write `disabled` followed by a newline into the private `rex-osc-7501` file in the collector state directory, with permissions 0600. The default directory on Mac is `~/Library/Application Support/Wokintosh/collector`. On Linux it is `$XDG_STATE_HOME/wokintosh` or `~/.local/state/wokintosh` when the environment variable is unset. Remove the marker to restore automatic discovery. Existing private `enabled` markers remain valid.
 
-Provider-confirmed subagents stay associated with their parents and follow the list's existing helper filter. A named OSC record contributes to its verified parent as background work and inherits a provider task's kind if their IDs match. Separate Rex panes without provider parentage stay visible. OSC titles, messages, pane IDs and process details are excluded from snapshots and mobile feeds. The collector still emits schema version 1.
+Run `wokintosh-agent snapshot --diagnostics` on the collector host to include local provenance. The diagnostic entries identify the source of the collector's status and, where available, the Rex match method and reported terminal state. For example, a row can show `providerTranscript` for status and `codexOpenRollout` for the Rex identity match when the collector preserved Done after a Rex Idle report. Normal protocol 1 snapshots and mobile publishing omit these fields. No terminal messages, pane IDs, process IDs, or rollout paths appear in diagnostics.

@@ -30,7 +30,7 @@ from datetime import datetime, timezone, timedelta
 from contextlib import contextmanager
 from urllib.parse import urlsplit, parse_qsl, unquote
 
-COLLECTOR_VERSION = '2.1.3'
+COLLECTOR_VERSION = '2.1.4'
 MAX_COLLECTOR_BYTES = 1024 * 1024
 
 MAX_LOG_BYTES = 2 * 1024 * 1024
@@ -838,15 +838,28 @@ OSC_STATUS = {
 }
 
 
-def rex_osc_enabled(state_dir):
+def rex_osc_enabled(state_dir, home=None):
+    if platform.system() not in ('Linux', 'Darwin') or state_dir.is_symlink():
+        return False
     marker = state_dir / 'rex-osc-7501'
     try:
         info = marker.lstat()
-        return (platform.system() == 'Linux' and not state_dir.is_symlink() and
-                info.st_uid == os.getuid() and info.st_mode & 0o077 == 0 and
-                bounded_text(marker, 16) == 'enabled\n')
+    except FileNotFoundError:
+        return home is None or home == Path.home()
     except OSError:
         return False
+    return (info.st_uid == os.getuid() and info.st_mode & 0o077 == 0 and
+            bounded_text(marker, 16) == 'enabled\n')
+
+
+def rex_executable():
+    bundled = 'Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex'
+    if platform.system() == 'Darwin':
+        for folder in (Path('/Applications'), Path.home() / 'Applications'):
+            path = folder / bundled
+            if path.is_file() and os.access(path, os.X_OK):
+                return str(path)
+    return shutil.which('rex')
 
 
 def rex_object_id(value, kind):
@@ -859,15 +872,12 @@ def rex_pid(value):
     return value if type(value) is int and 1 < value <= 2147483647 else None
 
 
-def rex_json(command, deadline):
+def bounded_process_output(command, deadline, env=None):
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         return None
-    # A collector always observes the local server. Never inherit a different
-    # server or pane from the caller, or start a missing Rex instance.
-    env = {key: value for key, value in os.environ.items() if not key.startswith('REX_')}
     try:
-        with subprocess.Popen(['rex', '--autostart=false', '--timeout=400ms', *command],
+        with subprocess.Popen(command,
                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                               stderr=subprocess.DEVNULL, env=env) as process:
             try:
@@ -878,8 +888,7 @@ def rex_json(command, deadline):
                         chunk = os.read(process.stdout.fileno(), 16384)
                         if not chunk:
                             if process.wait(timeout=max(0, deadline - time.monotonic())) == 0:
-                                value = json.loads(output)
-                                return value if isinstance(value, dict) else None
+                                return bytes(output)
                             return None
                         output.extend(chunk)
                         if len(output) > 1024 * 1024 or time.monotonic() >= deadline:
@@ -887,9 +896,24 @@ def rex_json(command, deadline):
             finally:
                 if process.poll() is None:
                     process.kill()
-    except (OSError, ValueError, subprocess.TimeoutExpired, RecursionError):
+    except (OSError, ValueError, subprocess.TimeoutExpired):
         pass
     return None
+
+
+def rex_json(command, deadline):
+    rex = rex_executable()
+    if not rex:
+        return None
+    # Observe the local server without inheriting a caller's server or pane.
+    env = {key: value for key, value in os.environ.items() if not key.startswith('REX_')}
+    payload = bounded_process_output([rex, '--autostart=false', '--timeout=400ms', *command],
+                                     deadline, env)
+    try:
+        value = json.loads(payload) if payload is not None else None
+        return value if isinstance(value, dict) else None
+    except (ValueError, RecursionError):
+        return None
 
 
 def linux_process_started_at(start):
@@ -900,43 +924,181 @@ def linux_process_started_at(start):
         return None
 
 
+def rex_process_started_at(identity):
+    start, domain = identity
+    if domain == 'darwin':
+        try:
+            return datetime.strptime(start, '%a %b %d %H:%M:%S %Y').replace(tzinfo=timezone.utc)
+        except ValueError:
+            return None
+    return linux_process_started_at(start) if domain.startswith('linux:') else None
+
+
+def rex_process_graph(deadline):
+    output = bounded_process_output(['/bin/ps', '-ax', '-o', 'pid=,ppid=,uid=,comm='],
+                                    min(deadline, time.monotonic() + 0.25))
+    if output is None:
+        return {}
+    result = {}
+    for line in output.decode('utf-8', 'replace').splitlines():
+        fields = line.split(None, 3)
+        if len(fields) != 4 or not all(s.isdecimal() and len(s) <= 10 for s in fields[:3]):
+            continue
+        pid, ppid, uid = map(int, fields[:3])
+        if uid == os.getuid():
+            result[pid] = (ppid, Path(fields[3]).name.removesuffix(' (deleted)'))
+    return result
+
+
+def rex_codex_processes(graph, pid):
+    if graph.get(pid, (None, None))[1] != 'codex':
+        return set()
+    owners = {pid}
+    for _ in range(4):
+        descendants = {child for child, (parent, name) in graph.items()
+                       if parent in owners and name == 'codex'}
+        if descendants <= owners:
+            break
+        owners |= descendants
+        if len(owners) > 8:
+            return set()
+    return owners
+
+
+def rex_rollout_path(path, root):
+    if not isinstance(path, str) or not path.startswith(str(root) + '/'):
+        return False
+    return re.fullmatch(r'rollout-[A-Za-z0-9_-]+\.jsonl', Path(path).name) is not None
+
+
+def rex_linux_rollouts(pid, root, deadline):
+    paths = set()
+    descriptors = Path('/proc') / str(pid) / 'fd'
+    try:
+        with os.scandir(descriptors) as entries:
+            for index, entry in enumerate(entries):
+                if index >= 256 or time.monotonic() >= deadline:
+                    return None
+                try:
+                    path = os.readlink(entry.path)
+                    if not rex_rollout_path(path, root):
+                        continue
+                    with (descriptors.parent / 'fdinfo' / entry.name).open() as stream:
+                        text = stream.read(4096)
+                    flags = re.search(r'^flags:\s*([0-7]+)$', text, re.M)
+                    if flags and int(flags[1], 8) & os.O_ACCMODE in (os.O_WRONLY, os.O_RDWR):
+                        paths.add(path)
+                except OSError:
+                    continue
+    except OSError:
+        return None
+    return paths
+
+
+def rex_mac_rollouts(owners, root, deadline):
+    output = bounded_process_output(['/usr/sbin/lsof', '-nP', '-a', '-p',
+                                     ','.join(map(str, sorted(owners))), '-F0pafn'],
+                                    min(deadline, time.monotonic() + 0.35))
+    if output is None:
+        return None
+    paths = set()
+    access = None
+    for field in output.decode('utf-8', 'surrogateescape').split('\0'):
+        field = field.lstrip('\n')
+        code, value = field[:1], field[1:]
+        if code in ('f', 'p'):
+            access = None
+        elif code == 'a':
+            access = value
+        elif code == 'n' and access in ('w', 'u') and rex_rollout_path(value, root):
+            paths.add(value)
+    return paths
+
+
+def rex_codex_rollouts(home, pid, deadline, graph):
+    """Look only at writable rollout descriptors in the foreground Codex process tree."""
+    owners = rex_codex_processes(graph, pid)
+    if not owners:
+        return set()
+    root = home / '.codex' / 'sessions'
+    if not safe_home_path(root, home):
+        return None
+    if platform.system() == 'Darwin':
+        paths = rex_mac_rollouts(owners, root, deadline)
+    else:
+        paths = set()
+        for owner in owners:
+            result = rex_linux_rollouts(owner, root, deadline)
+            if result is None:
+                return None
+            paths.update(result)
+    if paths and owners != rex_codex_processes(rex_process_graph(deadline), pid):
+        return None
+    return paths
+
+
+def rex_codex_match(home, pid, process, block, deadline, graph, hook_bindings, known_rollouts):
+    observed = rex_codex_rollouts(home, pid, deadline, graph)
+    hook = dict(hook_bindings.get(('codex', None, pid, *process), {}))
+    for identity, bound_at in hook_bindings.get(('codex', block, pid, *process), {}).items():
+        hook[identity] = max(hook.get(identity, bound_at), bound_at)
+    if observed:
+        if any(path not in known_rollouts for path in observed):
+            return None, None, None
+        identities = {known_rollouts[path] for path in observed} - {None}
+        if len(identities) != 1:
+            return None, None, None
+        identity = next(iter(identities))
+        # A hook recorded after this terminal record can indicate a thread switch,
+        # even if the app server has already opened the new rollout.
+        binding = hook.get(identity)
+        if hook:
+            newest = max(hook.values())
+            if binding != newest or sum(value == newest for value in hook.values()) != 1:
+                return None, None, None
+        return identity, binding, 'codexOpenRollout'
+    if len(hook) == 1:
+        identity, binding = next(iter(hook.items()))
+        return identity, binding, 'codexHook'
+    return None, None, None
+
+
 def rex_binding(value):
     if not isinstance(value, dict):
         return None
-    block, pid = rex_object_id(value.get('block'), 'block'), rex_pid(value.get('pid'))
+    block, pid = value.get('block'), rex_pid(value.get('pid'))
     start, domain = value.get('start'), value.get('domain')
-    if (block and pid and isinstance(start, str) and re.fullmatch(r'[0-9]{1,24}', start) and
-            isinstance(domain, str) and domain.startswith('linux:') and len(domain) <= 256):
+    if (block is not None and not rex_object_id(block, 'block')) or not pid:
+        return None
+    if not isinstance(start, str) or not 0 < len(start) <= 128 or not isinstance(domain, str) or len(domain) > 256:
+        return None
+    if domain == 'darwin' or (domain.startswith('linux:') and re.fullmatch(r'[0-9]{1,24}', start)):
         return {'block': block, 'pid': pid, 'start': start, 'domain': domain}
     return None
 
 
 def rex_hook_binding(provider, state_dir):
-    # Codex can omit a thread ID from its terminal record. Capture the
-    # provider's real process incarnation while its own hook supplies the ID.
-    if provider != 'codex' or not rex_osc_enabled(state_dir):
+    # The provider's app server can be a child of the TUI, and Codex can
+    # remove terminal environment variables when it launches a hook.
+    if provider != 'codex' or not rex_osc_enabled(state_dir) or not rex_executable():
         return None
     block = rex_object_id(os.environ.get('REX_BLOCK'), 'block')
-    if not block:
-        return None
-    pid = os.getppid()
+    graph = rex_process_graph(time.monotonic() + 0.2)
+    pid, owner = os.getppid(), None
     for _ in range(16):
-        if not rex_pid(pid):
+        if pid not in graph:
             break
-        path = Path('/proc') / str(pid)
-        try:
-            if path.stat().st_uid != os.getuid():
-                break
-            executable = Path(os.readlink(path / 'exe').removesuffix(' (deleted)')).name
-            if executable == 'codex':
-                identity = claude_process_identity(pid, 0.1)
-                if identity:
-                    return rex_binding({'block': block, 'pid': pid, 'start': identity[0], 'domain': identity[1]})
-                break
-            pid = int((path / 'stat').read_text().rsplit(')', 1)[1].split()[1])
-        except (OSError, ValueError, IndexError):
+        parent, executable = graph[pid]
+        if executable == 'codex':
+            owner = pid
+        elif owner is not None:
             break
-    return None
+        pid = parent
+    if owner is None:
+        return None
+    identity = claude_process_identity(owner, 0.1)
+    return rex_binding({'block': block, 'pid': owner, 'start': identity[0],
+                        'domain': identity[1]}) if identity else None
 
 
 def rex_claude_session(home, pid, process):
@@ -952,6 +1114,8 @@ def rex_claude_session(home, pid, process):
 
 def rex_antigravity_sessions(home, pid):
     """The live CLI holds the UUID-named presence file for its conversation."""
+    if platform.system() != 'Linux':
+        return set()
     presence = home / '.gemini' / 'antigravity-cli' / 'presence'
     if not safe_home_path(presence, home):
         return set()
@@ -1009,12 +1173,14 @@ def osc7501_records(records, pid, started, now):
     return {key: value for key, value in selected.items() if key not in conflicts}
 
 
-def rex_osc_observations(home, sessions, hook_bindings, now):
+def rex_osc_observations(home, sessions, hook_bindings, now, known_rollouts=None):
     deadline = time.monotonic() + 1.5
     raw = rex_json(['ls', '--json'], deadline) or {}
     groups = raw.get('sessions')
     if not isinstance(groups, list) or len(groups) > 32:
         return {}
+    known_rollouts = known_rollouts or {}
+    process_graph = None
     candidates = {}
     seen = set()
     conflicts = set()
@@ -1051,24 +1217,33 @@ def rex_osc_observations(home, sessions, hook_bindings, now):
                 continue
             pid = rex_pid(foreground.get('pid'))
             process = claude_process_identity(pid, 0.1) if pid else None
-            started = linux_process_started_at(process[0]) if process else None
+            started = rex_process_started_at(process) if process else None
             if started is None:
                 continue
             entries = osc7501_records(records, pid, started, now)
             for provider, name in entries:
                 if name:  # A named worker cannot establish a session binding.
                     continue
+                root = entries[(provider, '')]
                 bound_at = started
+                needs_fresh_status = False
                 if provider == 'claude':
                     identity = rex_claude_session(home, pid, process)
+                    match = 'claudeRegistry'
                 elif provider == 'antigravity':
                     identities = rex_antigravity_sessions(home, pid)
                     identity = next(iter(identities)) if len(identities) == 1 else None
+                    match = 'antigravityPresence'
+                elif provider == 'codex':
+                    if process_graph is None:
+                        process_graph = rex_process_graph(deadline)
+                    identity, binding, match = rex_codex_match(
+                        home, pid, process, block_id, deadline, process_graph, hook_bindings, known_rollouts)
+                    bound_at = max(started, binding) if binding else started
+                    needs_fresh_status = match == 'codexOpenRollout' and binding is None
                 else:
-                    bindings = hook_bindings.get((provider, block_id, pid, *process), {})
-                    identity, bound_at = next(iter(bindings.items())) if len(bindings) == 1 else (None, started)
+                    continue
                 key = (provider, identity)
-                root = entries[(provider, '')]
                 session = sessions.get(key)
                 if (not session or session.get('isHelper') or session.get('parentId') or
                         root[1] < bound_at or claude_process_identity(pid, 0.1) != process):
@@ -1078,7 +1253,7 @@ def rex_osc_observations(home, sessions, hook_bindings, now):
                 scope = hashlib.sha256(json.dumps([provider, block_id, pid, *process]).encode()).hexdigest()
                 children = {name: value for (app, name), value in entries.items()
                             if app == provider and name and value[1] >= bound_at}
-                candidates[key] = (scope, root, children)
+                candidates[key] = (scope, root, children, match, needs_fresh_status)
     return {key: value for key, value in candidates.items() if key not in conflicts}
 
 
@@ -1176,8 +1351,8 @@ def apply_osc7501_children(background, children, now, previous):
             for task in background['tasks'] if task['id'] in current_ids}
 
 
-def reconcile_rex_osc(home, state_dir, sessions, bindings, now):
-    observations = rex_osc_observations(home, sessions, bindings, now)
+def reconcile_rex_osc(home, state_dir, sessions, bindings, now, known_rollouts):
+    observations = rex_osc_observations(home, sessions, bindings, now, known_rollouts)
     if not observations:
         return
     # An isolated metadata file uses the existing bounded, no-follow hook
@@ -1193,21 +1368,31 @@ def reconcile_rex_osc(home, state_dir, sessions, bindings, now):
                     last_seen = parse_time(entry.get('seenAt'), None)
                     if last_seen and now - last_seen <= timedelta(hours=6):
                         recent[scope] = entry
-            for key, (scope, root, children) in observations.items():
+            for key, (scope, root, children, match, needs_fresh_status) in observations.items():
                 identity = hashlib.sha256(key[1].encode()).hexdigest()
                 old = recent.get(scope, {})
                 if parse_time(old.get('seenAt'), now) > now:
                     continue
                 changed = old.get('session') not in (None, identity)
-                after = now if changed else parse_time(old.get('boundAfter'), None)
-                if changed or (after and root[1] < after):
+                cold = needs_fresh_status and old.get('session') is None
+                after = now if changed or cold else parse_time(old.get('boundAfter'), None)
+                candidate = dict(sessions[key])
+                evidence = {'rexMatch': match, 'rexState': root[0], 'rexUpdatedAt': stamp(root[1])}
+                if changed or cold or (after and root[1] < after):
                     lifecycle = {}
+                    evidence['rexUseReason'] = 'awaitingFreshStatus'
                 else:
                     if after:
                         children = {name: child for name, child in children.items() if child[1] >= after}
-                    candidate = dict(sessions[key])
                     lifecycle = apply_osc7501(candidate, root, children, now, old)
-                    updated[key] = candidate
+                    if candidate.get('_osc7501Foreground') or (candidate['state'] != sessions[key]['state'] and children):
+                        candidate['_statusSource'] = 'osc7501ViaRex'
+                    elif root[0] == 'idle' and candidate['state'] == 'finished':
+                        evidence['rexUseReason'] = 'keptCompletion'
+                    else:
+                        evidence['rexUseReason'] = 'keptProviderStatus'
+                candidate['_rexDiagnostic'] = evidence
+                updated[key] = candidate
                 recent[scope] = dict(lifecycle, session=identity, seenAt=stamp(now),
                                      boundAfter=stamp(after) if after else None)
             latest = dict(sorted(recent.items(), key=lambda pair: pair[1]['seenAt'], reverse=True)[:64])
@@ -2742,7 +2927,7 @@ def merge_helper_background(sessions, now):
         visit(key, set())
 
 
-def make_snapshot(home, state_dir, now, host_name=None):
+def make_snapshot(home, state_dir, now, host_name=None, diagnostics=False):
     state_dir.mkdir(parents=True, exist_ok=True)
     title_index = {}
     for item in records(home / '.codex/session_index.jsonl'):
@@ -2752,12 +2937,13 @@ def make_snapshot(home, state_dir, now, host_name=None):
     for session in discover_antigravity(home, now):
         key = (session['provider'], session['id'])
         if key not in sessions or session['updatedAt'] > sessions[key]['updatedAt']:
-            sessions[key] = session
+            sessions[key] = dict(session, _statusSource='providerDiscovery')
     transcript_identities = set()
     transcript_paths = {}
+    known_rollouts = {}
     bridge_links = {}
     ended_bridge_sessions = set()
-    observe_rex = rex_osc_enabled(state_dir)
+    observe_rex = rex_osc_enabled(state_dir, home)
     rex_bindings = {}
     errors = []
     cached = load_parse_cache(state_dir / 'parse-cache.json')
@@ -2802,8 +2988,10 @@ def make_snapshot(home, state_dir, now, host_name=None):
                     key = (provider, session['id'])
                     transcript_paths[key] = path
                     transcript_identities.add(key)
+                    if provider == 'codex':
+                        known_rollouts[str(path)] = None if session.get('isHelper') else session['id']
                     if key not in sessions or session['updatedAt'] > sessions[key]['updatedAt']:
-                        sessions[key] = session
+                        sessions[key] = dict(session, _statusSource='providerTranscript')
             except (OSError, ValueError, TypeError, KeyError):
                 continue
     for entry in hook_summaries(state_dir):
@@ -2812,6 +3000,7 @@ def make_snapshot(home, state_dir, now, host_name=None):
             if entry is None or entry.get('_opencodeDeleted'):
                 continue
             provider, identity = entry['provider'], entry['id']
+            entry['_statusSource'] = 'providerHook'
             key = (provider, identity)
             binding = entry.get('_rexBinding') if observe_rex else None
             if binding:
@@ -2844,7 +3033,7 @@ def make_snapshot(home, state_dir, now, host_name=None):
                 # leaves bounded history. A newer transcript still supersedes old hooks.
                 current = sessions[key]
                 background = merge_background(current.get('background'), entry.get('background'))
-                current.update({field: entry[field] for field in ('state', 'activity', 'updatedAt')})
+                current.update({field: entry[field] for field in ('state', 'activity', 'updatedAt', '_statusSource')})
                 if background:
                     if not entry.get('background') and parse_time(entry['updatedAt'], now) > parse_time(background['foregroundUpdatedAt'], now):
                         background.update(foregroundState=entry['state'], foregroundUpdatedAt=entry['updatedAt'])
@@ -2862,7 +3051,11 @@ def make_snapshot(home, state_dir, now, host_name=None):
                     observed = parse_time(event['_observedAt'], now)
                     if observed >= parse_time(boundary, now):
                         previous_time = current['updatedAt']
+                        provenance_fields = ('state', 'activity', 'updatedAt')
+                        prior = tuple(current[field] for field in provenance_fields)
                         current = apply_hook_state(current, event, observed)
+                        if tuple(current[field] for field in provenance_fields) != prior:
+                            current['_statusSource'] = 'providerHook'
                         if parse_time(previous_time, now) > observed:
                             current['updatedAt'] = previous_time
                 sessions[key] = finalize(current, now)
@@ -2870,7 +3063,7 @@ def make_snapshot(home, state_dir, now, host_name=None):
                 # Legacy hook summaries cannot prove that a transcript input wait was answered.
                 calls, unknown = pending_input_state(sessions[key])
                 if not calls and not unknown:
-                    sessions[key].update({field: entry[field] for field in ('state', 'activity', 'updatedAt')})
+                    sessions[key].update({field: entry[field] for field in ('state', 'activity', 'updatedAt', '_statusSource')})
                     finalize(sessions[key], now)
         except (OSError, ValueError, KeyError, TypeError):
             continue
@@ -2890,7 +3083,7 @@ def make_snapshot(home, state_dir, now, host_name=None):
     if goal_identities is None:
         errors.append('Goal status unavailable')
     if observe_rex:
-        reconcile_rex_osc(home, state_dir, sessions, rex_bindings, now)
+        reconcile_rex_osc(home, state_dir, sessions, rex_bindings, now, known_rollouts)
     additional_links = additional_provider_links(state_dir)
     missing_bridges = {identity for (provider, identity), session in sessions.items()
                        if provider == 'claude' and not session.get('isHelper') and not session.get('parentId') and
@@ -2899,6 +3092,8 @@ def make_snapshot(home, state_dir, now, host_name=None):
     for key, session in sessions.items():
         finalize(session, now)
         session['goalBlocked'] = key in goal_identities if goal_identities is not None else (True if session.get('goalBlocked') is True else None)
+        if session['goalBlocked'] and session['state'] == 'blocked':
+            session['_statusSource'] = 'goalMarker'
         if session['provider'] == 'claude':
             bridge = bridge_links.get(key) or live_bridges.get(session['id'])
             if bridge:
@@ -2921,6 +3116,12 @@ def make_snapshot(home, state_dir, now, host_name=None):
     shared_sources = read_shared_sources(home, now)
     if shared_sources is not None:
         snapshot['sharedSources'] = shared_sources
+    if diagnostics:
+        snapshot['diagnostics'] = {'rexEnabled': observe_rex, 'sessions': [
+            dict(provider=row['provider'], id=row['id'],
+                 statusSource=sessions[(row['provider'], row['id'])].get('_statusSource', 'unknown'),
+                 **sessions[(row['provider'], row['id'])].get('_rexDiagnostic', {}))
+            for row in recent]}
     return snapshot
 
 
@@ -3402,6 +3603,7 @@ def main(argv=None):
     snapshot = sub.add_parser('snapshot', help='Print protocol-v1 JSON snapshot')
     snapshot.add_argument('--json', action='store_true', help='Compatibility; JSON is always emitted')
     snapshot.add_argument('--host-name')
+    snapshot.add_argument('--diagnostics', action='store_true', help='Include local session status provenance')
     hook = sub.add_parser('hook', help='Observe a lifecycle hook from stdin; always return neutral JSON')
     hook.add_argument('--provider', choices=PROVIDERS, required=True)
     hook.add_argument('--event', choices=ANTIGRAVITY_EVENTS, help='Antigravity event name supplied by the installed observer')
@@ -3422,7 +3624,7 @@ def main(argv=None):
     state_dir = args.state_dir or state_directory(args.home)
     now = datetime.now(timezone.utc)
     if args.command == 'snapshot':
-        print(json.dumps(make_snapshot(args.home, state_dir, now, args.host_name), separators=(',', ':')))
+        print(json.dumps(make_snapshot(args.home, state_dir, now, args.host_name, diagnostics=args.diagnostics), separators=(',', ':')))
     elif args.command == 'refresh-observer':
         try:
             print(json.dumps(refresh_managed_observer(args.home)))

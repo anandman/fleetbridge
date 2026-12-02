@@ -37,7 +37,7 @@ class CollectorDistributionTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             snapshot = json.loads(result.stdout)
             self.assertEqual(snapshot["schemaVersion"], 1)
-            self.assertEqual(snapshot["collector"]["version"], "2.1.3")
+            self.assertEqual(snapshot["collector"]["version"], "2.1.4")
             self.assertEqual(snapshot["sessions"], [])
             manifest = json.loads((output / "collector-manifest.json").read_text())
             self.assertEqual(manifest["sha256"], hashlib.sha256((installed / "wokintosh-agent").read_bytes()).hexdigest())
