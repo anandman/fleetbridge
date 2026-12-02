@@ -226,6 +226,56 @@ print(json.dumps({'schemaVersion':1,'host':{'id':'machine','name':'Fixture Mac',
         self.assertNotIn(self.registry["adminToken"], command.stdout)
         self.assertEqual(json.loads(command.stdout)["protocolVersion"], 1)
 
+    def test_notifications_registration_is_private_and_revoked_with_publishing(self):
+        self.start()
+        feed = self.feed()[1]
+        mobile_port = self.registry["mobilePort"]
+        admin_port = self.registry["adminPort"]
+        admin_token = self.registry["adminToken"]
+        path = "/wokintosh/v1/notifications"
+        token = "c" * 64
+        registration = {
+            "schemaVersion": 1, "publisherID": feed["publisherID"], "deviceID": str(uuid.uuid4()), "revision": 1,
+            "options": {"deviceToken": token, "environment": "sandbox", "viewID": feed["widgets"][0]["id"],
+                        "needsYou": False, "done": True},
+        }
+
+        self.assertEqual(self.request(mobile_port, path, admin_token, registration)[0], 401)
+        self.assertEqual(self.request(admin_port, "/v1/notifications", admin_token, registration)[0], 404)
+        wrong_list = dict(registration, options=dict(registration["options"], viewID=str(uuid.uuid4())))
+        self.assertEqual(self.request(mobile_port, path, self.mobile, wrong_list)[0], 409)
+        invalid = dict(registration, options=dict(registration["options"], deviceToken="nothex"))
+        self.assertEqual(self.request(mobile_port, path, self.mobile, invalid)[0], 400)
+        self.assertEqual(self.request(mobile_port, path, self.mobile, dict(registration, padding="a" * 4096))[0], 413)
+        self.assertEqual(self.request(mobile_port, path, self.mobile, registration),
+                         (200, {"registered": True, "deliveryConfigured": False}))
+
+        subscriptions = self.profile / "notification-subscriptions.json"
+        self.assertEqual(subscriptions.stat().st_mode & 0o777, 0o600)
+        self.assertIn(token, subscriptions.read_text())
+        self.assertNotIn(self.mobile, subscriptions.read_text())
+        self.assertNotIn(token, json.dumps(self.feed()[1]))
+        self.stop()
+        self.start()
+        self.assertIn(token, subscriptions.read_text())
+        removal = dict(registration, options=None, revision=2)
+        self.assertEqual(self.request(self.registry["mobilePort"], path, self.mobile, removal),
+                         (200, {"registered": False, "deliveryConfigured": False}))
+        self.assertNotIn(token, subscriptions.read_text())
+        self.stop()
+        self.start()
+        self.assertEqual(self.request(self.registry["mobilePort"], path, self.mobile, registration)[0], 409)
+        self.assertNotIn(token, subscriptions.read_text())
+
+        renewal = dict(registration, revision=3)
+        self.assertEqual(self.request(self.registry["mobilePort"], path, self.mobile, renewal)[0], 200)
+        admin_port, admin_token = self.registry["adminPort"], self.registry["adminToken"]
+        configuration = self.request(admin_port, "/v1/state", admin_token)[1]["state"]["configuration"]
+        configuration["publishing"]["enabled"] = False
+        self.assertEqual(self.request(admin_port, "/v1/configuration", admin_token,
+                         {"expectedRevision": configuration["revision"], "configuration": configuration})[0], 200)
+        self.assertNotIn(token, subscriptions.read_text())
+
     def test_extracted_runtime_runs_without_its_build_tree(self):
         distribution = self.root / "distribution"
         distribution.mkdir()

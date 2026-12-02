@@ -36,9 +36,17 @@ private final class SignalWaiter:@unchecked Sendable {
     private static func run(_ arguments:[String])async throws {
         guard let command=arguments.first else {throw UsageError()}
         if command=="--version" {print("FleetBridge \(FleetBridgeVersion.current) (protocol \(FleetBridgeVersion.protocolVersion))");return}
-        guard ["serve","status","stop"].contains(command) else {throw UsageError()}
+        guard ["serve","status","stop","configure-push"].contains(command) else {throw UsageError()}
         var options:[String:String]=[:];var index=1
-        let allowed:Set<String>=["--data-dir","--collector","--mobile-token-file","--mobile-port","--poll-interval"]
+        let allowed:Set<String>
+        switch command {
+        case "configure-push":
+            allowed = ["--data-dir","--environment","--team-id","--key-id","--topic","--key-file"]
+        case "serve":
+            allowed = ["--data-dir","--collector","--mobile-token-file","--mobile-port","--poll-interval"]
+        default:
+            allowed = ["--data-dir"]
+        }
         while index<arguments.count {
             let key=arguments[index]
             guard allowed.contains(key),options[key]==nil,index+1<arguments.count else {throw UsageError()}
@@ -46,6 +54,15 @@ private final class SignalWaiter:@unchecked Sendable {
         }
         guard let path=options["--data-dir"],path.hasPrefix("/") else {throw UsageError()}
         let directory=URL(fileURLWithPath:path,isDirectory:true).standardizedFileURL
+        if command=="configure-push" {
+            guard let teamID=options["--team-id"],let keyID=options["--key-id"],let topic=options["--topic"],
+                  let keyPath=options["--key-file"],keyPath.hasPrefix("/"),let environmentName=options["--environment"],
+                  let environment=AgentPushEnvironment(rawValue:environmentName) else {throw UsageError()}
+            let key=try readPushKey(keyPath)
+            try AgentPushSender.install(directory:directory,teamID:teamID,keyID:keyID,topic:topic,keyPEM:key,environment:environment)
+            print("APNs credentials saved. Restart FleetBridge to activate them.")
+            return
+        }
         if command=="status" || command=="stop" {
             guard let registry=try ServiceRegistryFile.load(directory:directory) else {throw FleetBridgeError.unavailable}
             let client=try FleetBridgeClient(registry:registry),status=try await client.status()
@@ -81,7 +98,29 @@ private final class SignalWaiter:@unchecked Sendable {
             await runtime.shutdown()
         } catch {await runtime.shutdown();throw error}
     }
+    private static func readPushKey(_ path: String) throws -> Data {
+        let descriptor = Darwin.open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+        guard descriptor >= 0 else { throw CocoaError(.fileReadNoPermission) }
+        let file = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        defer { try? file.close() }
+        var info = stat()
+        guard fstat(descriptor, &info) == 0 else { throw CocoaError(.fileReadNoPermission) }
+        try ServicePrivateFiles.check(info)
+        let maximumBytes = 4096
+        guard info.st_size <= maximumBytes, let data = try file.read(upToCount: maximumBytes + 1),
+              data.count <= maximumBytes else { throw FleetBridgeError.invalid }
+        return data
+    }
+
     private struct UsageError:LocalizedError {
-        var errorDescription:String? {"Usage: fleetbridge serve --data-dir ABSOLUTE_PATH --collector ABSOLUTE_PATH; fleetbridge status|stop --data-dir ABSOLUTE_PATH; fleetbridge --version"}
+        var errorDescription:String? {
+            """
+            Usage:
+              fleetbridge serve --data-dir ABSOLUTE_PATH --collector ABSOLUTE_PATH
+              fleetbridge status|stop --data-dir ABSOLUTE_PATH
+              fleetbridge configure-push --data-dir ABSOLUTE_PATH --environment sandbox|production --team-id TEAM --key-id KEY --topic APP_ID --key-file ABSOLUTE_PATH
+              fleetbridge --version
+            """
+        }
     }
 }

@@ -1,7 +1,7 @@
 import Foundation
 
 public enum FleetBridgeVersion {
-    public static let current="0.2.2"
+    public static let current="0.3.0"
     public static let protocolVersion=1
 }
 
