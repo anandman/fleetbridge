@@ -88,6 +88,75 @@ class RexTests(unittest.TestCase):
         self.assertNotIn(BLOCK, json.dumps(result))
         return {row['id']: row for row in result['sessions']}
 
+    def test_default_discovery_accepts_running_rex_on_linux(self):
+        self.hook('claude', CLAUDE)
+        self.claude_registry(CLAUDE)
+        self.records = [status('working')]
+        self.start_fixture()
+        self.enable.unlink()
+        with patch.object(agent.Path, 'home', return_value=self.home):
+            self.assertEqual(self.snapshot()[CLAUDE]['state'], 'working')
+
+    def test_mac_claude_uses_process_start_and_keeps_provenance_diagnostic_only(self):
+        self.hook('claude', CLAUDE)
+        self.claude_registry(CLAUDE)
+        registry = self.home / '.claude' / 'sessions' / f'{PID}.json'
+        record = json.loads(registry.read_text())
+        token = 'Tue Dec  1 18:00:00 2026'
+        record.update(procStart=token, pidDomain='darwin')
+        registry.write_text(json.dumps(record))
+        self.records = [status('working')]
+        self.start_fixture()
+        self.proc = (token, 'darwin')
+        with patch.object(agent.platform, 'system', return_value='Darwin'):
+            self.assertEqual(self.snapshot()[CLAUDE]['state'], 'working')
+            report = agent.make_snapshot(self.home, self.state, NOW, diagnostics=True)
+        self.assertEqual(report['diagnostics']['sessions'][0]['statusSource'], 'osc7501ViaRex')
+        self.assertEqual(report['diagnostics']['sessions'][0]['rexMatch'], 'claudeRegistry')
+        self.assertNotIn('statusSource', report['sessions'][0])
+        self.assertNotIn('diagnostics', agent.make_snapshot(self.home, self.state, NOW))
+
+    def test_codex_rollout_selects_only_an_exact_open_session_and_rejects_two(self):
+        self.hook('codex', CODEX, 'SessionStart', seconds=-20)
+        self.hook('codex', OTHER, 'SessionStart', seconds=-20)
+        self.records = [status('working', app='codex')]
+        self.start_fixture()
+        paths = []
+        for identity in (CODEX, OTHER):
+            path = self.home / '.codex' / 'sessions' / f'rollout-2026-12-01T11-00-00-{identity}.jsonl'
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps({'type':'session_meta','timestamp':at(-100),
+                            'payload':{'id':identity,'cwd':'/fixture/same-project'}})+'\n')
+            os.utime(path, ((NOW-timedelta(seconds=1)).timestamp(),)*2)
+            paths.append(str(path))
+        # A retained duplicate of the same thread must not hide the open path.
+        older = Path(paths[0]).with_name(f'rollout-2026-11-30T11-00-00-{CODEX}.jsonl')
+        older.write_bytes(Path(paths[0]).read_bytes())
+        os.utime(older, ((NOW-timedelta(seconds=60)).timestamp(),)*2)
+        with patch.object(agent, 'rex_codex_rollouts', return_value={paths[0]}):
+            first = agent.make_snapshot(self.home, self.state, NOW, diagnostics=True)
+            evidence = next(x for x in first['diagnostics']['sessions'] if x['id'] == CODEX)
+            self.assertEqual(evidence['rexMatch'], 'codexOpenRollout')
+            self.assertEqual(evidence['rexUseReason'], 'awaitingFreshStatus')
+            self.assertNotEqual(next(x for x in first['sessions'] if x['id'] == CODEX)['state'], 'working')
+            self.records = [status('working', app='codex', delta=1)]
+            rows = self.snapshot(2)
+        self.assertEqual(rows[CODEX]['state'], 'working')
+        self.assertNotEqual(rows[OTHER]['state'], 'working')
+        with patch.object(agent, 'rex_codex_rollouts', return_value=set(paths)):
+            self.assertNotEqual(self.snapshot(3)[CODEX]['state'], 'working')
+
+    def test_hook_can_bind_through_codex_child_without_terminal_environment(self):
+        self.start_fixture()
+        with patch.dict(agent.os.environ, {}, clear=True), \
+                patch.object(agent, 'rex_executable', return_value='/fixture/rex'), \
+                patch.object(agent.os, 'getppid', return_value=2122), \
+                patch.object(agent, 'rex_process_graph', return_value={
+                    2122: (2121, 'sh'), 2121: (PID, 'codex'), PID: (1999, 'codex'), 1999: (1, 'bash')}):
+            self.hook('codex', CODEX, 'SessionStart', seconds=-20)
+        self.records = [status('working', app='codex')]
+        self.assertEqual(self.snapshot()[CODEX]['state'], 'working')
+
     def test_rex_matches_claude_by_live_identity_and_respects_fallback(self):
         self.hook('claude', CLAUDE)
         self.hook('claude', OTHER)
@@ -145,7 +214,7 @@ class RexTests(unittest.TestCase):
         self.claude_registry(CLAUDE)
         self.start_fixture()
         with patch.object(agent, 'rex_json', create=True, side_effect=AssertionError('Rex should be off')):
-            self.enable.unlink()
+            self.enable.write_text('disabled\n')
             self.assertEqual(self.snapshot()[CLAUDE]['state'], 'finished')
 
     def test_codex_uses_exact_hook_process_binding_and_rejects_conflict(self):
