@@ -67,6 +67,7 @@ public enum ServiceInterface:Sendable {case mobile,admin}
     public var statusProvider:(()->ServiceStatus?)?
     public var pairingProvider:(()throws->PhonePairing?)?
     public var onRotateKey:(()throws->Void)?
+    var onNotificationRegistration: ((AgentNotificationRegistration, Date) throws -> AgentNotificationReceipt)?
     public var onMigration:((ServiceMigrationRequest)throws->Void)?
     public init(engine:AgentStateEngine,interface:ServiceInterface,token:String) {self.engine=engine;self.interface=interface;self.token=token}
     public func respond(to request:ServiceHTTPRequest,at now:Date=Date())->ServiceHTTPResult {
@@ -77,6 +78,22 @@ public enum ServiceInterface:Sendable {case mobile,admin}
                 if ["GET","HEAD"].contains(request.method),["/v1/widgets","/wokintosh/v1/widgets"].contains(request.path) {
                     guard engine.state.configuration.publishing.enabled else {return reply(503,"Publishing Unavailable")}
                     return reply(200,"OK",try engine.feed(at:now).encoded())
+                }
+                if request.method=="POST",["/v1/notifications","/wokintosh/v1/notifications"].contains(request.path) {
+                    guard request.body.count <= AgentNotificationRegistration.maximumBytes else { return reply(413, "Request Too Large") }
+                    let registration = try JSONDecoder().decode(AgentNotificationRegistration.self, from: request.body)
+                    guard registration.valid else { return reply(400, "Bad Request") }
+                    let configuration = engine.state.configuration
+                    guard configuration.publishing.enabled, registration.publisherID == configuration.publishing.publisherID else {
+                        return reply(403, "Notifications Unavailable")
+                    }
+                    if let options = registration.options,
+                       !configuration.views.contains(where: { $0.id == options.viewID && $0.published }) {
+                        return reply(409, "Published List Changed")
+                    }
+                    guard let onNotificationRegistration else { throw FleetBridgeError.unavailable }
+                    let receipt = try onNotificationRegistration(registration, now)
+                    return reply(200, "OK", try JSONEncoder().encode(receipt))
                 }
                 if request.method=="POST",["/v1/agent-actions","/wokintosh/v1/agent-actions"].contains(request.path) {
                     guard request.body.count<=16384 else {return reply(413,"Request Too Large")}

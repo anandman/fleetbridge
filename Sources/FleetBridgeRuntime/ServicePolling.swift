@@ -11,6 +11,7 @@ import FleetBridgeMacTransport
     private let python=LocalPythonDiscovery()
     private var task:Task<Void,Never>?
     public private(set) var lastPollAt:Date?
+    var didIngest: ((FleetBridgeSnapshot, Date) -> Void)?
     public private(set) var problem:String?
     public init(engine:AgentStateEngine,collector:URL,interval:TimeInterval=8) {self.engine=engine;self.collector=collector;self.interval=max(0.1,min(3600,interval))}
     public func start() {
@@ -61,7 +62,13 @@ import FleetBridgeMacTransport
         guard !Task.isCancelled else {return}
         let allowed=Set(engine.state.configuration.machines.filter(\.enabled).map{$0.id.uuidString}).union(["local"])
         feeds=feeds.filter{allowed.contains($0.key)}
-        do {try engine.ingest(feeds,at:Date());lastPollAt=Date();problem=nil}
+        do {
+            let now = Date()
+            try engine.ingest(feeds, at: now)
+            lastPollAt = now
+            problem = nil
+            didIngest?(engine.snapshot, now)
+        }
         catch {problem="Collector state could not be saved"}
     }
 }

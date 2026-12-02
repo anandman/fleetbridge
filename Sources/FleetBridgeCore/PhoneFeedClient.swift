@@ -27,7 +27,7 @@ public final class PhoneFeedClient:@unchecked Sendable {
         request.setValue("Bearer "+pairing.token,forHTTPHeaderField:"Authorization")
         request.setValue("application/json",forHTTPHeaderField:"Accept")
         request.setValue("no-store",forHTTPHeaderField:"Cache-Control")
-        return try await send(request,command:false)
+        return try PublishedWidgetFeed.decode(await send(request,command:false))
     }
     public func perform(_ command:AgentControlCommand,pairing:PhonePairing)async throws->PublishedWidgetFeed {
         var request=URLRequest(url:pairing.endpointURL.deletingLastPathComponent().appendingPathComponent("agent-actions"))
@@ -36,10 +36,21 @@ public final class PhoneFeedClient:@unchecked Sendable {
         request.setValue("application/json",forHTTPHeaderField:"Content-Type")
         request.setValue("application/json",forHTTPHeaderField:"Accept")
         request.setValue("no-store",forHTTPHeaderField:"Cache-Control")
-        return try await send(request,command:true)
+        return try PublishedWidgetFeed.decode(await send(request,command:true))
     }
-    private func send(_ request:URLRequest,command:Bool)async throws->PublishedWidgetFeed {
-        let operation=PhoneFetchOperation(command:command)
+    public func updateNotifications(_ registration:AgentNotificationRegistration,pairing:PhonePairing)async throws->AgentNotificationReceipt {
+        var request=URLRequest(url:pairing.endpointURL.deletingLastPathComponent().appendingPathComponent("notifications"))
+        request.httpMethod="POST"
+        request.httpBody=try JSONEncoder().encode(registration)
+        request.setValue("Bearer "+pairing.token,forHTTPHeaderField:"Authorization")
+        request.setValue("application/json",forHTTPHeaderField:"Content-Type")
+        request.setValue("application/json",forHTTPHeaderField:"Accept")
+        request.setValue("no-store",forHTTPHeaderField:"Cache-Control")
+        let data=try await send(request,command:false,maximumBytes:AgentNotificationRegistration.maximumBytes)
+        return try JSONDecoder().decode(AgentNotificationReceipt.self,from:data)
+    }
+    private func send(_ request:URLRequest,command:Bool,maximumBytes:Int=PublishedWidgetFeed.maximumBytes)async throws->Data {
+        let operation=PhoneFetchOperation(command:command,maximumBytes:maximumBytes)
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation {continuation in
                 operation.start(request,configuration:configuration,continuation:continuation)
@@ -52,14 +63,19 @@ public final class PhoneFeedClient:@unchecked Sendable {
 /// response before a size check, and redirects must never forward the access key.
 private final class PhoneFetchOperation:NSObject,URLSessionDataDelegate,@unchecked Sendable {
     private let command:Bool
-    init(command:Bool) {self.command=command;super.init()}
+    private let maximumBytes:Int
+    init(command:Bool,maximumBytes:Int) {
+        self.command=command
+        self.maximumBytes=maximumBytes
+        super.init()
+    }
     private let lock=NSLock()
-    private var continuation:CheckedContinuation<PublishedWidgetFeed,Error>?
+    private var continuation:CheckedContinuation<Data,Error>?
     private var session:URLSession?
     private var task:URLSessionDataTask?
     private var bytes=Data()
     private var cancelled=false
-    func start(_ request:URLRequest,configuration:URLSessionConfiguration,continuation:CheckedContinuation<PublishedWidgetFeed,Error>) {
+    func start(_ request:URLRequest,configuration:URLSessionConfiguration,continuation:CheckedContinuation<Data,Error>) {
         lock.lock()
         self.continuation=continuation
         if cancelled {lock.unlock();finish(.failure(CancellationError()));return}
@@ -72,7 +88,7 @@ private final class PhoneFetchOperation:NSObject,URLSessionDataDelegate,@uncheck
         lock.lock();cancelled=true;lock.unlock()
         finish(.failure(CancellationError()))
     }
-    private func finish(_ result:Result<PublishedWidgetFeed,Error>) {
+    private func finish(_ result:Result<Data,Error>) {
         lock.lock()
         guard let continuation else {lock.unlock();return}
         self.continuation=nil
@@ -92,18 +108,18 @@ private final class PhoneFetchOperation:NSObject,URLSessionDataDelegate,@uncheck
             else if command && http.statusCode==409 {finish(.failure(AgentControlError.conflict))}
             else {finish(.failure([401,403].contains(http.statusCode) ? PhoneFetchError.unauthorized : .unavailable))};return
         }
-        guard response.expectedContentLength<=PublishedWidgetFeed.maximumBytes else {completionHandler(.cancel);finish(.failure(PhoneFetchError.oversized));return}
+        guard response.expectedContentLength<=maximumBytes else {completionHandler(.cancel);finish(.failure(PhoneFetchError.oversized));return}
         completionHandler(.allow)
     }
     func urlSession(_ session:URLSession,dataTask:URLSessionDataTask,didReceive data:Data) {
         lock.lock()
         guard continuation != nil else {lock.unlock();return}
-        guard data.count<=PublishedWidgetFeed.maximumBytes-bytes.count else {lock.unlock();finish(.failure(PhoneFetchError.oversized));return}
+        guard data.count<=maximumBytes-bytes.count else {lock.unlock();finish(.failure(PhoneFetchError.oversized));return}
         bytes.append(data);lock.unlock()
     }
     func urlSession(_ session:URLSession,task:URLSessionTask,didCompleteWithError error:Error?) {
         if let error {finish(.failure(error));return}
         lock.lock();let data=bytes;lock.unlock()
-        do {finish(.success(try PublishedWidgetFeed.decode(data)))} catch {finish(.failure(error))}
+        finish(.success(data))
     }
 }

@@ -1,0 +1,241 @@
+import CryptoKit
+import Foundation
+import XCTest
+import FleetBridgeCore
+@testable import FleetBridgeRuntime
+
+@MainActor final class AgentPushSenderTests: XCTestCase {
+    private let teamID = "TEAMID1234"
+    private let keyID = "KEYID12345"
+    private let topic = "com.example.wokintosh"
+    private let deviceToken = String(repeating: "9a", count: 32)
+    private let now = Date(timeIntervalSince1970: 1_800_000_000)
+    private let eventID = UUID(uuidString: "98765432-1ABC-4DEF-89AB-0123456789AB")!
+
+    func testInstallationRequiresValidCredentialsAndPrivatePermissions() throws {
+        let directory = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        XCTAssertFalse(AgentPushSender(directory: directory).configured)
+        let key = P256.Signing.PrivateKey()
+        try install(key, in: directory)
+        XCTAssertTrue(AgentPushSender(directory: directory).configured)
+
+        let config = try XCTUnwrap(FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil).first)
+        let fileMode = try XCTUnwrap(FileManager.default.attributesOfItem(atPath: config.path)[.posixPermissions] as? NSNumber)
+        let directoryMode = try XCTUnwrap(FileManager.default.attributesOfItem(atPath: directory.path)[.posixPermissions] as? NSNumber)
+        XCTAssertEqual(fileMode.intValue, 0o600)
+        XCTAssertEqual(directoryMode.intValue, 0o700)
+        XCTAssertThrowsError(try AgentPushSender.install(directory: directory, teamID: teamID, keyID: keyID, topic: topic, keyPEM: Data("invalid".utf8)))
+        XCTAssertTrue(AgentPushSender(directory: directory).configured)
+        XCTAssertThrowsError(try AgentPushSender.install(directory: directory, teamID: teamID, keyID: keyID, topic: topic + "\r\n", keyPEM: Data(key.pemRepresentation.utf8)))
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: config.path)
+        XCTAssertFalse(AgentPushSender(directory: directory).configured)
+        XCTAssertThrowsError(try install(key, in: directory))
+
+        let original = directory.appendingPathComponent("original-private-file")
+        try FileManager.default.moveItem(at: config, to: original)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: original.path)
+        try FileManager.default.createSymbolicLink(at: config, withDestinationURL: original)
+        XCTAssertFalse(AgentPushSender(directory: directory).configured)
+        XCTAssertThrowsError(try install(key, in: directory))
+    }
+
+    func testAlertRequestUsesPrivatePayloadAndSignedCachedProviderToken() async throws {
+        let directory = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        defer { PushURLProtocol.stub.reset() }
+        let key = P256.Signing.PrivateKey()
+        try install(key, in: directory)
+        let sender = AgentPushSender(directory: directory, protocolClasses: [PushURLProtocol.self])
+        PushURLProtocol.stub.respond(status: 200)
+
+        let first = await sender.deliver(.needsYou, id: eventID, token: deviceToken, environment: .sandbox, at: now)
+        let next = await sender.deliver(.done, id: eventID, token: deviceToken, environment: .production, at: now.addingTimeInterval(30 * 60))
+        let refreshed = await sender.deliver(.done, id: eventID, token: deviceToken, environment: .production, at: now.addingTimeInterval(45 * 60))
+        XCTAssertEqual(first, .accepted)
+        XCTAssertEqual(next, .accepted)
+        XCTAssertEqual(refreshed, .accepted)
+        let requests = PushURLProtocol.stub.requests
+        XCTAssertEqual(requests.count, 3)
+        let firstRequest = try XCTUnwrap(requests.first)
+        XCTAssertEqual(firstRequest.url?.absoluteString, "https://api.sandbox.push.apple.com/3/device/\(deviceToken)")
+        XCTAssertEqual(requests.last?.url?.absoluteString, "https://api.push.apple.com/3/device/\(deviceToken)")
+        XCTAssertEqual(firstRequest.httpMethod, "POST")
+        XCTAssertEqual(firstRequest.value(forHTTPHeaderField: "apns-topic"), topic)
+        XCTAssertEqual(firstRequest.value(forHTTPHeaderField: "apns-push-type"), "alert")
+        XCTAssertEqual(firstRequest.value(forHTTPHeaderField: "apns-priority"), "10")
+        XCTAssertEqual(firstRequest.value(forHTTPHeaderField: "apns-collapse-id"), "98765432-1abc-4def-89ab-0123456789ab")
+        XCTAssertEqual(firstRequest.value(forHTTPHeaderField: "apns-expiration"), "0")
+        XCTAssertLessThanOrEqual(firstRequest.timeoutInterval, 10)
+        let firstAlert = try alert(in: firstRequest)
+        let lastAlert = try alert(in: XCTUnwrap(requests.last))
+        XCTAssertNotEqual(firstAlert["title"], lastAlert["title"])
+
+        let authorization = try XCTUnwrap(firstRequest.value(forHTTPHeaderField: "Authorization"))
+        XCTAssertEqual(requests.dropFirst().first?.value(forHTTPHeaderField: "Authorization"), authorization)
+        XCTAssertNotEqual(requests.last?.value(forHTTPHeaderField: "Authorization"), authorization)
+        XCTAssertTrue(authorization.hasPrefix("bearer "))
+        let jwt = authorization.dropFirst(7).split(separator: ".")
+        XCTAssertEqual(jwt.count, 3)
+        guard jwt.count == 3 else { return }
+        let header = try XCTUnwrap(JSONSerialization.jsonObject(with: base64URL(jwt[0])) as? [String: String])
+        XCTAssertEqual(header, ["alg": "ES256", "kid": keyID])
+        let claims = try XCTUnwrap(JSONSerialization.jsonObject(with: base64URL(jwt[1])) as? [String: Any])
+        XCTAssertEqual(Set(claims.keys), ["iss", "iat"])
+        XCTAssertEqual(claims["iss"] as? String, teamID)
+        XCTAssertEqual(claims["iat"] as? Int, 1_800_000_000)
+        let signature = try P256.Signing.ECDSASignature(rawRepresentation: base64URL(jwt[2]))
+        XCTAssertTrue(key.publicKey.isValidSignature(signature, for: Data("\(jwt[0]).\(jwt[1])".utf8)))
+    }
+
+    func testOnlyExplicitAPNsTokenRejectionsInvalidateDeviceTokens() async throws {
+        let directory = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        defer { PushURLProtocol.stub.reset() }
+        try install(P256.Signing.PrivateKey(), in: directory)
+        let sender = AgentPushSender(directory: directory, protocolClasses: [PushURLProtocol.self])
+        let cases: [(Int, String, AgentPushResult)] = [
+            (400, #"{"reason":"BadDeviceToken"}"#, .invalidToken),
+            (410, #"{"reason":"Unregistered","timestamp":1800000000000}"#, .invalidToken),
+            (410, #"{"reason":"ExpiredToken"}"#, .failed),
+            (400, #"{"reason":"DeviceTokenNotForTopic"}"#, .failed),
+            (403, #"{"reason":"InvalidProviderToken"}"#, .failed),
+            (500, #"{"reason":"BadDeviceToken"}"#, .failed),
+            (410, #"{"reason":"Unregistered"}"# + String(repeating: " ", count: 4096), .failed),
+            (410, "", .failed),
+            (503, "", .failed)
+        ]
+        for (status, body, expected) in cases {
+            PushURLProtocol.stub.respond(status: status, body: Data(body.utf8))
+            let result = await sender.deliver(.done, id: eventID, token: deviceToken, environment: .production, at: now)
+            XCTAssertEqual(result, expected, "HTTP \(status)")
+        }
+    }
+
+    func testEnvironmentScopedCredentialsNeverGoToTheOtherEndpoint() async throws {
+        let directory = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        defer { PushURLProtocol.stub.reset() }
+        let key = P256.Signing.PrivateKey()
+        try AgentPushSender.install(directory: directory, teamID: teamID, keyID: keyID, topic: topic, keyPEM: Data(key.pemRepresentation.utf8), environment: .sandbox)
+        let sender = AgentPushSender(directory: directory, protocolClasses: [PushURLProtocol.self])
+        PushURLProtocol.stub.respond(status: 200)
+        XCTAssertTrue(sender.configured(for: .sandbox))
+        XCTAssertFalse(sender.configured(for: .production))
+
+        let declined = await sender.deliver(.done, id: eventID, token: deviceToken, environment: .production, at: now)
+        XCTAssertEqual(declined, .failed)
+        XCTAssertTrue(PushURLProtocol.stub.requests.isEmpty)
+        let accepted = await sender.deliver(.done, id: eventID, token: deviceToken, environment: .sandbox, at: now)
+        XCTAssertEqual(accepted, .accepted)
+    }
+
+    func testRedirectsAndMalformedTokenCannotForwardTheProviderCredential() async throws {
+        let directory = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        defer { PushURLProtocol.stub.reset() }
+        try install(P256.Signing.PrivateKey(), in: directory)
+        let sender = AgentPushSender(directory: directory, protocolClasses: [PushURLProtocol.self])
+        PushURLProtocol.stub.respond(status: 307, redirect: URL(string: "https://example.invalid/capture")!)
+
+        let malformed = await sender.deliver(.done, id: eventID, token: "a/other-path?token", environment: .production, at: now)
+        XCTAssertEqual(malformed, .failed)
+        XCTAssertEqual(PushURLProtocol.stub.requests.count, 0)
+        let redirected = await sender.deliver(.done, id: eventID, token: deviceToken, environment: .production, at: now)
+        XCTAssertEqual(redirected, .failed)
+        XCTAssertEqual(PushURLProtocol.stub.requests.compactMap { $0.url?.host }, ["api.push.apple.com"])
+    }
+
+    private func temporaryDirectory() -> URL {
+        FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    }
+
+    private func install(_ key: P256.Signing.PrivateKey, in directory: URL) throws {
+        try AgentPushSender.install(directory: directory, teamID: teamID, keyID: keyID, topic: topic, keyPEM: Data(key.pemRepresentation.utf8))
+    }
+
+    private func alert(in request: URLRequest) throws -> [String: String] {
+        let body = try XCTUnwrap(request.httpBody)
+        let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        XCTAssertEqual(Set(payload.keys), ["aps"])
+        let aps = try XCTUnwrap(payload["aps"] as? [String: Any])
+        XCTAssertEqual(Set(aps.keys), ["alert"])
+        let alert = try XCTUnwrap(aps["alert"] as? [String: String])
+        XCTAssertEqual(Set(alert.keys), ["title", "body"])
+        return alert
+    }
+
+    private func base64URL(_ value: Substring) throws -> Data {
+        let base64 = value.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+        return try XCTUnwrap(Data(base64Encoded: base64 + String(repeating: "=", count: (4 - base64.count % 4) % 4)))
+    }
+}
+
+private final class PushURLProtocol: URLProtocol, @unchecked Sendable {
+    final class Stub: @unchecked Sendable {
+        struct Response {
+            let status: Int
+            let body: Data
+            let redirect: URL?
+        }
+
+        private let lock = NSLock()
+        private var response = Response(status: 500, body: Data(), redirect: nil)
+        private var recorded: [URLRequest] = []
+
+        var requests: [URLRequest] { lock.withLock { recorded } }
+
+        func respond(status: Int, body: Data = Data(), redirect: URL? = nil) {
+            lock.withLock { response = Response(status: status, body: body, redirect: redirect) }
+        }
+
+        func record(_ request: URLRequest) -> Response {
+            lock.withLock {
+                var captured = request
+                if let stream = request.httpBodyStream {
+                    stream.open()
+                    defer { stream.close() }
+                    var buffer = [UInt8](repeating: 0, count: 256)
+                    var body = Data()
+                    while stream.hasBytesAvailable {
+                        let count = stream.read(&buffer, maxLength: buffer.count)
+                        guard count > 0 else { break }
+                        body.append(contentsOf: buffer.prefix(count))
+                    }
+                    captured.httpBody = body
+                }
+                recorded.append(captured)
+                return response
+            }
+        }
+
+        func reset() {
+            lock.withLock {
+                recorded = []
+                response = Response(status: 500, body: Data(), redirect: nil)
+            }
+        }
+    }
+
+    static let stub = Stub()
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let url = request.url else { return }
+        let fixture = Self.stub.record(request)
+        if let redirect = fixture.redirect, url != redirect {
+            let response = HTTPURLResponse(url: url, statusCode: fixture.status, httpVersion: "HTTP/2", headerFields: ["Location": redirect.absoluteString])!
+            client?.urlProtocol(self, wasRedirectedTo: URLRequest(url: redirect), redirectResponse: response)
+            return
+        }
+        let response = HTTPURLResponse(url: url, statusCode: fixture.status, httpVersion: "HTTP/2", headerFields: ["Content-Type": "application/json"])!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: fixture.body)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+}
