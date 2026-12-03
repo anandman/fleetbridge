@@ -30,7 +30,7 @@ from datetime import datetime, timezone, timedelta
 from contextlib import contextmanager
 from urllib.parse import urlsplit, parse_qsl, unquote
 
-COLLECTOR_VERSION = '2.1.4'
+COLLECTOR_VERSION = '2.1.5'
 MAX_COLLECTOR_BYTES = 1024 * 1024
 
 MAX_LOG_BYTES = 2 * 1024 * 1024
@@ -1253,7 +1253,8 @@ def rex_osc_observations(home, sessions, hook_bindings, now, known_rollouts=None
                 scope = hashlib.sha256(json.dumps([provider, block_id, pid, *process]).encode()).hexdigest()
                 children = {name: value for (app, name), value in entries.items()
                             if app == provider and name and value[1] >= bound_at}
-                candidates[key] = (scope, root, children, match, needs_fresh_status)
+                target = {'sessionID': session_id, 'blockID': block_id, 'foregroundPID': pid}
+                candidates[key] = (scope, root, children, match, needs_fresh_status, target)
     return {key: value for key, value in candidates.items() if key not in conflicts}
 
 
@@ -1273,7 +1274,12 @@ def apply_osc7501(session, root, children, now, previous):
         state, at = 'done', prior_done
     discovery_only = session['provider'] == 'antigravity' and session.get('activity') == 'Lifecycle hooks not observed'
     agrees_on_work = state == 'working' and provider_state == 'working'
-    if (at >= current or discovery_only or agrees_on_work) and not (state == 'idle' and provider_state == 'finished'):
+    # Claude can report an OSC Working update for a just-finished turn after its
+    # Stop hook, especially when that turn has left a background watcher.
+    late_claude_work = (session['provider'] == 'claude' and state == 'working' and provider_state == 'finished' and
+                        0 <= (at - current).total_seconds() <= 1)
+    uses_foreground = at >= current or discovery_only or agrees_on_work
+    if uses_foreground and not late_claude_work and not (state == 'idle' and provider_state == 'finished'):
         foreground, activity, _ = OSC_STATUS[state]
         if state == 'done':
             started_work = parse_time(previous.get('workAt'), None)
@@ -1293,7 +1299,7 @@ def apply_osc7501(session, root, children, now, previous):
     history = {'rootAt': stamp(root[1])}
     if state == 'done' and session.get('_osc7501Foreground'):
         history['doneAt'] = stamp(at)
-    elif state in ('working', 'blocked'):
+    elif state in ('working', 'blocked') and not late_claude_work:
         history['workAt'] = stamp(root[1])
     if children and not background:
         background = dict(version=1, foregroundState=session['state'],
@@ -1368,7 +1374,7 @@ def reconcile_rex_osc(home, state_dir, sessions, bindings, now, known_rollouts):
                     last_seen = parse_time(entry.get('seenAt'), None)
                     if last_seen and now - last_seen <= timedelta(hours=6):
                         recent[scope] = entry
-            for key, (scope, root, children, match, needs_fresh_status) in observations.items():
+            for key, (scope, root, children, match, needs_fresh_status, _) in observations.items():
                 identity = hashlib.sha256(key[1].encode()).hexdigest()
                 old = recent.get(scope, {})
                 if parse_time(old.get('seenAt'), now) > now:
@@ -2927,7 +2933,7 @@ def merge_helper_background(sessions, now):
         visit(key, set())
 
 
-def make_snapshot(home, state_dir, now, host_name=None, diagnostics=False):
+def make_snapshot(home, state_dir, now, host_name=None, diagnostics=False, rex_lookup=None):
     state_dir.mkdir(parents=True, exist_ok=True)
     title_index = {}
     for item in records(home / '.codex/session_index.jsonl'):
@@ -3067,6 +3073,13 @@ def make_snapshot(home, state_dir, now, host_name=None, diagnostics=False):
                     finalize(sessions[key], now)
         except (OSError, ValueError, KeyError, TypeError):
             continue
+    if rex_lookup is not None:
+        # The private on-demand lookup never publishes pane metadata or records
+        # observations. Reuse the same complete inventory and provider proof.
+        if not observe_rex or rex_lookup not in sessions:
+            return None
+        match = rex_osc_observations(home, sessions, rex_bindings, now, known_rollouts).get(rex_lookup)
+        return match[-1] if match else None
     for key, path in transcript_paths.items():
         before_liveness = time.monotonic()
         refresh_background_liveness(sessions[key], path, now, before_liveness + max(0, liveness_budget))
@@ -3604,6 +3617,9 @@ def main(argv=None):
     snapshot.add_argument('--json', action='store_true', help='Compatibility; JSON is always emitted')
     snapshot.add_argument('--host-name')
     snapshot.add_argument('--diagnostics', action='store_true', help='Include local session status provenance')
+    rex_target = sub.add_parser('rex-target', help='Look up one verified live pane for local navigation')
+    rex_target.add_argument('--provider', choices=tuple(REX_APPS.values()), required=True)
+    rex_target.add_argument('--session-id', required=True)
     hook = sub.add_parser('hook', help='Observe a lifecycle hook from stdin; always return neutral JSON')
     hook.add_argument('--provider', choices=PROVIDERS, required=True)
     hook.add_argument('--event', choices=ANTIGRAVITY_EVENTS, help='Antigravity event name supplied by the installed observer')
@@ -3625,6 +3641,9 @@ def main(argv=None):
     now = datetime.now(timezone.utc)
     if args.command == 'snapshot':
         print(json.dumps(make_snapshot(args.home, state_dir, now, args.host_name, diagnostics=args.diagnostics), separators=(',', ':')))
+    elif args.command == 'rex-target':
+        identity = canonical_thread_id(args.session_id)
+        print(json.dumps(make_snapshot(args.home, state_dir, now, rex_lookup=(args.provider, identity)) if identity else None))
     elif args.command == 'refresh-observer':
         try:
             print(json.dumps(refresh_managed_observer(args.home)))

@@ -20,6 +20,29 @@ final class AgentNotificationPreviewTests: XCTestCase {
         XCTAssertThrowsError(try preview.seal(pairingToken: "weak"))
     }
 
+    func testEncryptedRouteResolvesOnlyItsPublisherListAndRow() throws {
+        let now = Date()
+        let session = AgentSession(id: "private-fixture-session", provider: "codex", title: "Fixture", project: "fixture", state: .finished, updatedAt: now)
+        let row = SessionRow(hostID: "mac", hostName: "Mac", session: session, completionPending: true,
+                             completionObservedAt: now.addingTimeInterval(-3600))
+        let agents = PublishedAgents.make(rows: [row], sourceObservations: ["mac": now], interval: .minutes15, showFinished: false, at: now)
+        let list = PublishedWidget(id: UUID(), name: "Fleet", agents: agents)
+        let other = PublishedWidget(id: UUID(), name: "Other", agents: agents)
+        var feed = PublishedWidgetFeed(publisherID: UUID(), publisherName: "Mac", publishedAt: now, widgets: [list, other])
+        let route = AgentNotificationRoute(publisherID: feed.publisherID, widgetID: list.id, rowID: row.id)
+        let preview = AgentNotificationPreview(agentName: "Fixture", kind: .done, route: route)
+        let envelope = try preview.seal(pairingToken: pairing)
+        let decoded = try AgentNotificationPreview.open(envelope, pairingToken: pairing)
+        XCTAssertEqual(decoded.route?.resolve(in: feed), PhoneRoute(publisherID: feed.publisherID, widgetID: list.id, rowID: row.id))
+        feed.widgets = [other]
+        XCTAssertNil(decoded.route?.resolve(in: feed))
+        feed.widgets = [list]
+        let replacement = PublishedWidgetFeed(publisherID: UUID(), publisherName: "Mac", publishedAt: now, widgets: [list])
+        XCTAssertNil(decoded.route?.resolve(in: replacement))
+        let old = try AgentNotificationPreview(agentName: "Fixture", kind: .done).seal(pairingToken: pairing)
+        XCTAssertNil(try AgentNotificationPreview.open(old, pairingToken: pairing).route)
+    }
+
     func testUnauthenticatedAndOversizedInputsAreRejected() throws {
         let preview = AgentNotificationPreview(agentName: "Fixture Private Agent", kind: .done)
         let sealed = try preview.seal(pairingToken: pairing)

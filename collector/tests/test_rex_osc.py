@@ -88,6 +88,30 @@ class RexTests(unittest.TestCase):
         self.assertNotIn(BLOCK, json.dumps(result))
         return {row['id']: row for row in result['sessions']}
 
+    def test_explicit_launch_lookup_is_scoped_to_a_live_exact_match(self):
+        self.hook('claude', CLAUDE)
+        self.hook('claude', OTHER)
+        self.claude_registry(CLAUDE)
+        self.records = [status('working')]
+        self.start_fixture()
+        self.assertEqual(agent.make_snapshot(self.home, self.state, NOW, rex_lookup=('claude', CLAUDE)),
+                         {'sessionID': SID, 'blockID': BLOCK, 'foregroundPID': PID})
+        self.assertIsNone(agent.make_snapshot(self.home, self.state, NOW, rex_lookup=('claude', OTHER)))
+        self.foreground = PID + 1
+        self.assertIsNone(agent.make_snapshot(self.home, self.state, NOW, rex_lookup=('claude', CLAUDE)))
+
+    def test_terminal_work_from_the_just_finished_turn_cannot_hide_monitoring(self):
+        self.hook('claude', CLAUDE, seconds=-5,
+                  background_tasks=[{'id': 'watch', 'type': 'monitor', 'status': 'running'}])
+        self.claude_registry(CLAUDE)
+        self.records = [status('working', delta=-4.94)]
+        self.start_fixture()
+        monitoring = self.snapshot()[CLAUDE]
+        self.assertEqual(monitoring['background']['foregroundState'], 'finished')
+        self.assertEqual(monitoring['state'], 'idle')
+        self.records = [status('working', delta=-1)]
+        self.assertEqual(self.snapshot()[CLAUDE]['state'], 'working')
+
     def test_default_discovery_accepts_running_rex_on_linux(self):
         self.hook('claude', CLAUDE)
         self.claude_registry(CLAUDE)
