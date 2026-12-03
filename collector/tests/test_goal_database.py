@@ -67,6 +67,41 @@ class GoalDatabaseTests(unittest.TestCase):
         value.update(state='blocked', activity='Goal blocked')
         agent.atomic_json(self.marker(identity), value)
 
+    def large_background(self):
+        return {'version': 1, 'foregroundState': 'working', 'foregroundUpdatedAt': agent.stamp(NOW),
+                'tasks': [{'id': f'task{index}', 'kind': 'shell', 'status': 'running',
+                           'label': 'fixture background task', 'startedAt': agent.stamp(NOW),
+                           'updatedAt': agent.stamp(NOW), 'observedAt': agent.stamp(NOW)}
+                          for index in range(64)]}
+
+    def test_automatic_goal_marker_never_copies_background_inventory(self):
+        key = ('codex', 'fixture')
+        self.goal()
+        current = agent.base_session('fixture', 'codex', '/fixture/project', NOW)
+        current['background'] = self.large_background()
+        rows = {key: current}
+        self.assertEqual(agent.merge_goal_markers(rows, self.state, self.home), {key})
+        self.assertEqual(len(rows[key]['background']['tasks']), 64)
+        self.assertLessEqual(self.marker().stat().st_size, agent.MAX_GOAL_MARKER_BYTES)
+        self.assertNotIn('background', json.loads(self.marker().read_text()))
+
+    def test_oversized_automatic_markers_reconcile_without_suppressing_other_goal_clears(self):
+        for identity in ('fixture', 'other'):
+            self.session(identity)
+            row = agent.base_session(identity, 'codex', '', NOW)
+            row.update(state='blocked', background=self.large_background(), _goalSource='codex', _goalId='old-goal')
+            agent.atomic_json(self.marker(identity), row)
+            self.assertGreater(self.marker(identity).stat().st_size, agent.MAX_GOAL_MARKER_BYTES)
+        self.goal('fixture', status='complete')
+        self.goal('other', status='blocked')
+        snapshot = self.snapshot()
+        self.assertNotIn('Goal status unavailable', snapshot['errors'])
+        rows = {row['id']: row for row in snapshot['sessions']}
+        self.assertFalse(rows['fixture']['goalBlocked'])
+        self.assertTrue(rows['other']['goalBlocked'])
+        self.assertFalse(self.marker().exists())
+        self.assertLessEqual(self.marker('other').stat().st_size, agent.MAX_GOAL_MARKER_BYTES)
+
     def test_ui_delete_after_rename_clears_without_any_new_hook_and_keeps_same_title_identity(self):
         self.session('other')
         for identity in ('fixture', 'other'):
