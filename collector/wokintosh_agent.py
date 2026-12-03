@@ -30,7 +30,7 @@ from datetime import datetime, timezone, timedelta
 from contextlib import contextmanager
 from urllib.parse import urlsplit, parse_qsl, unquote
 
-COLLECTOR_VERSION = '2.1.5'
+COLLECTOR_VERSION = '2.1.6'
 MAX_COLLECTOR_BYTES = 1024 * 1024
 
 MAX_LOG_BYTES = 2 * 1024 * 1024
@@ -54,6 +54,10 @@ MAX_HOOK_EVENTS = 64
 HOOK_STATE_VERSION = 1
 MAX_GOAL_MARKERS = 512
 MAX_GOAL_MARKER_BYTES = 4096
+MAX_LEGACY_GOAL_MARKER_BYTES = 128 * 1024
+GOAL_MARKER_FIELDS = tuple(field for field in SESSION_FIELDS if field not in ('background', 'goalBlocked', 'openURLs')) + (
+    '_goalSource', '_goalId', '_codexThreadID', '_bridgeSessionID', '_codexInternalReview',
+)
 CODEX_BLOCKED_STATUSES = {'blocked', 'paused', 'usage_limited', 'budget_limited'}
 CODEX_GOAL_STATUSES = CODEX_BLOCKED_STATUSES | {'active', 'complete'}
 
@@ -2113,12 +2117,12 @@ def state_directory(home=None):
     return Path(os.environ.get('XDG_STATE_HOME', str(home / '.local/state'))) / 'wokintosh'
 
 
-def atomic_json(path, data):
+def atomic_json(path, data, *, ensure_ascii=True):
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, temporary = tempfile.mkstemp(prefix='.wokintosh-', dir=path.parent)
     try:
         with os.fdopen(fd, 'w') as stream:
-            json.dump(data, stream, separators=(',', ':'))
+            json.dump(data, stream, separators=(',', ':'), ensure_ascii=ensure_ascii)
         os.replace(temporary, path)
     finally:
         try:
@@ -2514,17 +2518,16 @@ def reconcile_codex_goals(sessions, markers, goals, state_dir):
             continue
         current = sessions.get(key)
         if current is not None:
-            marker = {field: current[field] for field in SESSION_FIELDS if field in current}
+            marker = compact_goal_marker(current)
         elif old is not None:
-            marker = dict(old[1])
+            marker = compact_goal_marker(old[1])
         else:
             marker = base_session(identity, 'codex', '', parse_time(goal['updatedAt'], datetime.now(timezone.utc)))
         marker.update(state='blocked', activity='Goal blocked', updatedAt=goal['updatedAt'],
                       _goalSource='codex', _goalId=goal['goalId'])
-        marker.pop('goalBlocked', None)
         path = goal_marker_path(state_dir, 'codex', identity)
         if old is None or marker != old[1]:
-            atomic_json(path, marker)
+            write_goal_marker(path, marker)
         markers[key] = (path, marker)
         bindings[identity] = {field: goal[field] for field in ('goalId', 'updatedAt')}
     # Keep deletion receipts too: a delayed old helper must not resurrect a known goal.
@@ -2539,13 +2542,35 @@ def goal_marker_path(state_dir, provider, identity):
     return state_dir / 'goals' / (key + '.json')
 
 
-def load_goal_marker(path, strict=False):
+def compact_goal_marker(value):
+    return {field: value[field] for field in GOAL_MARKER_FIELDS if field in value}
+
+
+def write_goal_marker(path, value):
+    marker = compact_goal_marker(value)
+    if len(json.dumps(marker, separators=(',', ':'), ensure_ascii=False).encode()) > MAX_GOAL_MARKER_BYTES:
+        raise ValueError('Goal marker is too large')
+    atomic_json(path, marker, ensure_ascii=False)
+
+
+def load_goal_marker(path, strict=False, *, recover_oversized=False):
     try:
+        limit = MAX_LEGACY_GOAL_MARKER_BYTES if recover_oversized else MAX_GOAL_MARKER_BYTES
         with path.open('rb') as stream:
-            data = stream.read(MAX_GOAL_MARKER_BYTES + 1)
-        if len(data) > MAX_GOAL_MARKER_BYTES:
+            data = stream.read(limit + 1)
+        if len(data) > limit:
             raise ValueError('Goal marker is too large')
         raw = json.loads(data)
+        oversized = len(data) > MAX_GOAL_MARKER_BYTES
+        if oversized:
+            # Older collectors copied live task inventories into automatic goal
+            # records. Recover only that known format under the marker-store lock.
+            if (not isinstance(raw, dict) or raw.get('provider') != 'codex' or
+                    raw.get('_goalSource') != 'codex' or not isinstance(raw.get('background'), dict) or
+                    not isinstance(raw.get('id'), str) or path.is_symlink() or
+                    goal_marker_path(path.parent.parent, 'codex', raw['id']) != path):
+                raise ValueError('Goal marker is too large')
+            raw = compact_goal_marker(raw)
         result = valid_session(raw)
         if result is None or result['state'] != 'blocked':
             raise ValueError('Invalid goal marker')
@@ -2560,6 +2585,8 @@ def load_goal_marker(path, strict=False):
             if not isinstance(goal_id, str) or not goal_id or goal_id != clean(goal_id, 180):
                 raise ValueError('Invalid goal identity')
             result['_goalId'] = goal_id
+        if oversized:
+            write_goal_marker(path, result)
         return result
     except (OSError, ValueError, TypeError):
         if strict:
@@ -2594,7 +2621,7 @@ def set_goal_status(state_dir, provider, identity, status, now, title=None, proj
             entry['project'] = clean(project, 90) or entry['project']
         if entry != existing:
             entry['updatedAt'] = stamp(now)
-            atomic_json(path, entry)
+            write_goal_marker(path, entry)
         paths = sorted(path.parent.glob('*.json'), key=lambda item: item.stat().st_mtime_ns, reverse=True)
         for old in paths[MAX_GOAL_MARKERS:]:
             old.unlink(missing_ok=True)
@@ -2643,7 +2670,7 @@ def merge_goal_markers(sessions, state_dir, home=None, transcript_identities=fro
             markers = {}
             for path in paths:
                 try:
-                    marker = load_goal_marker(path, strict=True)
+                    marker = load_goal_marker(path, strict=True, recover_oversized=True)
                 except (OSError, ValueError, TypeError):
                     complete = False
                     continue
@@ -2665,7 +2692,7 @@ def merge_goal_markers(sessions, state_dir, home=None, transcript_identities=fro
                     classified['parentId'] = (current.get('parentId') if key in transcript_identities else
                                               current.get('parentId') or marker.get('parentId'))
                     if classified != marker:
-                        atomic_json(path, classified)
+                        write_goal_marker(path, classified)
                         marker = classified
                 if current is None:
                     sessions[key] = marker
