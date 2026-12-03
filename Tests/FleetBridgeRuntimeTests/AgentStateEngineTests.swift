@@ -37,6 +37,40 @@ import FleetBridgeCore
         let decoded=try PublishedWidgetFeed.decode(feed.encoded())
         XCTAssertEqual(decoded.widgets.first?.agents?.rows.first?.session.project,"project")
     }
+    func testClaudeHandoffClearsOnlyMirroredDoneNotice() throws {
+        let source = "00000000-0000-4000-8000-000000000001"
+        let worker = "00000000-0000-4000-8000-000000000002"
+        let olderSource = "00000000-0000-4000-8000-000000000003"
+        let engine = AgentStateEngine(state: initial())
+        let host = HostInfo(id: "machine", name: "Fixture Mac", platform: "macos")
+        func session(_ id: String, _ state: AgentState, at date: Date) -> AgentSession {
+            AgentSession(id: id, provider: "claude", title: "Same name", project: "fixture", state: state, updatedAt: date)
+        }
+        func inventory(_ sessions: [AgentSession], at date: Date) -> Snapshot {
+            Snapshot(schemaVersion: 1, host: host, generatedAt: date, sessions: sessions, system: SystemReading())
+        }
+        func ingest(_ snapshot: Snapshot) throws {
+            try engine.ingest(["local": FeedStatus(name: "Fixture Mac", snapshot: snapshot,
+                                                  refreshedAt: snapshot.generatedAt)], at: snapshot.generatedAt)
+        }
+        let start = now.addingTimeInterval(-10)
+        let handoff = now.addingTimeInterval(-2)
+        let later = now.addingTimeInterval(1)
+        try ingest(inventory([source, worker, olderSource].map { session($0, .working, at: start) }, at: start))
+        let previous = session(olderSource, .finished, at: now.addingTimeInterval(-5))
+        let result = session(worker, .finished, at: now)
+        try ingest(inventory([session(source, .finished, at: now), result, previous], at: now))
+        XCTAssertEqual(Set(engine.state.completions.pending.map(\.session.id)), [source, worker, olderSource])
+
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: encoder.encode(inventory([result], at: later))) as? [String: Any])
+        let cutoff = ISO8601DateFormatter().string(from: handoff)
+        json["continuedClaudeSessions"] = [source: cutoff, olderSource: cutoff]
+        try ingest(Snapshot.decode(JSONSerialization.data(withJSONObject: json)))
+        XCTAssertEqual(Set(engine.state.completions.pending.map(\.session.id)), [worker, olderSource])
+        XCTAssertEqual(Set(engine.rows(at: later).map(\.session.id)), [worker, olderSource])
+    }
     func testFleetViewSurvivesRemovingOtherViewsAndRestart()throws {
         let engine=AgentStateEngine(state:initial())
         let fleetID=engine.state.configuration.fleetViewID

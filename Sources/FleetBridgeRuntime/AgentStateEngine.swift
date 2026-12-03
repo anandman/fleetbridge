@@ -25,6 +25,17 @@ public enum AgentControlOrigin {case mobile,local(AgentView)}
         let reported=next.reportedBlockedSessions.applying(to:raw,connectedHostIDs:complete)
         let completionRows=next.blockedSessions.applying(to:reported,connectedHostIDs:connected)
         next.completions.ingest(completionRows,connectedHostIDs:Array(connected),at:now)
+        // A Done receipt stamped after the pane handed off is a mirrored
+        // completion. Earlier receipts belong to work the pane actually did.
+        for feed in feeds.values where feed.connected {
+            guard let snapshot = feed.snapshot, let handoffs = snapshot.continuedClaudeSessions,
+                  !handoffs.isEmpty else { continue }
+            for receipt in next.completions.pending where receipt.hostID == snapshot.host.id && receipt.session.provider == "claude" {
+                if let handoff = handoffs[receipt.session.id], receipt.session.updatedAt > handoff {
+                    next.completions.review(receipt.id)
+                }
+            }
+        }
         try commit(next)
     }
     public func migrate(_ imported:FleetBridgeState,id:UUID,sourceDigest:String,at now:Date=Date())throws {

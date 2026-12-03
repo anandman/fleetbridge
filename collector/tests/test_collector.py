@@ -73,6 +73,42 @@ class CollectorTests(unittest.TestCase):
         result=agent.read_claude(self.log("c.jsonl",[{"type":"assistant","sessionId":"c","timestamp":STAMP,"message":{"stop_reason":"tool_use"}}]),NOW)
         self.assertIsNotNone(result)
         self.assertEqual(result["state"],"working")
+    def test_claude_continuation_retires_source_pane_until_original_resumes(self):
+        source = "00000000-0000-4000-8000-000000000001"
+        target = "00000000-0000-4000-8000-000000000002"
+        other = "00000000-0000-4000-8000-000000000003"
+
+        def turn(identity, at):
+            return {"type": "user", "sessionId": identity, "cwd": "/fixture/repo",
+                    "timestamp": at.isoformat()}
+
+        def transcript(identity, rows):
+            return self.log(f".claude/projects/fixture/{identity}.jsonl", [
+                {"type": "custom-title", "sessionId": identity, "customTitle": "Same name"},
+                *rows,
+            ])
+
+        handoff = NOW - timedelta(seconds=2)
+        source_rows = [turn(source, NOW - timedelta(seconds=10)),
+                       {"type": "continued-in", "sessionId": source,
+                        "continuedInSessionId": target, "timestamp": handoff.isoformat()}]
+        transcript(source, source_rows)
+        transcript(other, [turn(other, NOW)])
+        state = self.root / "state"
+        self.assertEqual({row["id"] for row in agent.make_snapshot(self.root, state, NOW)["sessions"]},
+                         {source, other})
+
+        transcript(target, [turn(target, NOW)])
+        for _ in range(2):  # Also exercise the warm transcript cache.
+            snapshot = agent.make_snapshot(self.root, state, NOW)
+            self.assertEqual({row["id"] for row in snapshot["sessions"]}, {target, other})
+            self.assertEqual(agent.parse_time(snapshot["continuedClaudeSessions"][source], None), handoff)
+
+        transcript(source, source_rows + [turn(source, NOW)])
+        snapshot = agent.make_snapshot(self.root, state, NOW)
+        self.assertEqual({row["id"] for row in snapshot["sessions"]}, {source, target, other})
+        self.assertNotIn("continuedClaudeSessions", snapshot)
+
     def test_hook_attention_and_resume_transitions(self):
         result=agent.apply_hook_state({"id":"a","provider":"codex","state":"working"},{"hook_event_name":"PermissionRequest","session_id":"a"},NOW)
         self.assertIsNotNone(result)

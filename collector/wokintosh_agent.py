@@ -30,7 +30,7 @@ from datetime import datetime, timezone, timedelta
 from contextlib import contextmanager
 from urllib.parse import urlsplit, parse_qsl, unquote
 
-COLLECTOR_VERSION = '2.1.6'
+COLLECTOR_VERSION = '2.1.7'
 MAX_COLLECTOR_BYTES = 1024 * 1024
 
 MAX_LOG_BYTES = 2 * 1024 * 1024
@@ -1894,6 +1894,7 @@ def read_claude(path, now, previous_background=None):
         if item is SCAN_GAP:
             if session:
                 session.update(state='unknown', activity='Lifecycle outside bounded scan')
+                session.pop('_continuedIn', None)
             continue
         if item.get('type') == 'custom-title':
             title = clean(item.get('customTitle'), 90)
@@ -1912,6 +1913,11 @@ def read_claude(path, now, previous_background=None):
         if item.get('cwd'):
             session['project'] = clean(Path(item['cwd']).name, 90)
         kind = item.get('type')
+        if kind == 'continued-in' and not parent and identity == session['id'] == path.stem:
+            target = canonical_thread_id(item.get('continuedInSessionId'))
+            handoff_at = parse_time(item.get('timestamp'), None)
+            if target and target != identity and handoff_at and handoff_at <= now:
+                session['_continuedIn'] = {'id': target, 'at': stamp(handoff_at)}
         if background_notifications(item):
             continue
         message = item.get('message') or {}
@@ -1928,6 +1934,9 @@ def read_claude(path, now, previous_background=None):
             session['state'], session['activity'] = 'finished', 'Turn completed'
         if kind in ('user', 'assistant') or (kind == 'system' and item.get('subtype') == 'turn_duration'):
             session['updatedAt'] = stamp(last_time)
+            handoff = session.get('_continuedIn')
+            if handoff and last_time > parse_time(handoff['at'], now):
+                session.pop('_continuedIn')  # The original transcript has fresh activity.
     return read_background(path, session, now, previous_background)
 
 
@@ -2322,6 +2331,12 @@ def valid_session(value, provider=None):
     bridge_id = valid_bridge_id(value.get('_bridgeSessionID'))
     if value['provider'] == 'claude' and bridge_id:
         result['_bridgeSessionID'] = bridge_id
+    handoff = value.get('_continuedIn')
+    if value['provider'] == 'claude' and isinstance(handoff, dict):
+        target = canonical_thread_id(handoff.get('id'))
+        at = parse_time(handoff.get('at'), None)
+        if target and target != result['id'] and at:
+            result['_continuedIn'] = {'id': target, 'at': stamp(at)}
     result['isHelper'] = value.get('isHelper', False) or bool(value.get('parentId'))
     if value['provider'] == 'codex' and result['isHelper'] and value.get('_codexInternalReview') is True:
         result['_codexInternalReview'] = True
@@ -3004,6 +3019,8 @@ def make_snapshot(home, state_dir, now, host_name=None, diagnostics=False, rex_l
                 if provider == 'codex':
                     # Reparse old helper metadata while retaining cached background evidence.
                     fingerprint.append('helper-purpose-v1')
+                else:
+                    fingerprint.append('claude-continuation-v1')
                 entry = cached.get(key_hash)
                 previous = (entry.get('session') or {}).get('background') if isinstance(entry, dict) else None
                 if isinstance(entry, dict) and 'session' in entry and entry.get('fingerprint') == fingerprint:
@@ -3100,10 +3117,23 @@ def make_snapshot(home, state_dir, now, host_name=None, diagnostics=False, rex_l
                     finalize(sessions[key], now)
         except (OSError, ValueError, KeyError, TypeError):
             continue
+    continued_claude = {}
+    for key, path in transcript_paths.items():
+        source = sessions[key]
+        handoff = source.get('_continuedIn')
+        if key[0] != 'claude' or not handoff:
+            continue
+        target_key = ('claude', handoff['id'])
+        target_path = transcript_paths.get(target_key)
+        if target_path != path.with_name(handoff['id'] + '.jsonl'):
+            continue
+        later_handoff = sessions[target_key].get('_continuedIn')
+        if not later_handoff or parse_time(later_handoff['at'], now) > parse_time(handoff['at'], now):
+            continued_claude[key[1]] = handoff['at']
     if rex_lookup is not None:
         # The private on-demand lookup never publishes pane metadata or records
         # observations. Reuse the same complete inventory and provider proof.
-        if not observe_rex or rex_lookup not in sessions:
+        if not observe_rex or rex_lookup not in sessions or (rex_lookup[0] == 'claude' and rex_lookup[1] in continued_claude):
             return None
         match = rex_osc_observations(home, sessions, rex_bindings, now, known_rollouts).get(rex_lookup)
         return match[-1] if match else None
@@ -3122,6 +3152,8 @@ def make_snapshot(home, state_dir, now, host_name=None, diagnostics=False, rex_l
     goal_identities = merge_goal_markers(sessions, state_dir, home, transcript_identities)
     if goal_identities is None:
         errors.append('Goal status unavailable')
+    for identity in continued_claude:
+        sessions.pop(('claude', identity))
     if observe_rex:
         reconcile_rex_osc(home, state_dir, sessions, rex_bindings, now, known_rollouts)
     additional_links = additional_provider_links(state_dir)
@@ -3153,6 +3185,8 @@ def make_snapshot(home, state_dir, now, host_name=None, diagnostics=False, rex_l
     snapshot = {'schemaVersion': 1, 'host': {'id': host_identity(state_dir), 'name': clean(host_name or socket.gethostname().split('.')[0]), 'platform': 'macos' if platform.system() == 'Darwin' else platform.system().lower()},
                 'generatedAt': stamp(now), 'sessions': recent, 'system': system_stats(home, state_dir), 'errors': errors,
                 'collector': collector_metadata(home)}
+    if continued_claude:
+        snapshot['continuedClaudeSessions'] = continued_claude
     shared_sources = read_shared_sources(home, now)
     if shared_sources is not None:
         snapshot['sharedSources'] = shared_sources
