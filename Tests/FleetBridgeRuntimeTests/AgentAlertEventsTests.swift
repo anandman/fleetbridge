@@ -53,6 +53,42 @@ import FleetBridgeCore
         }
     }
 
+    func testDeliveryRejectsTheSameHostFromAnAmbiguousOrReplacementSource() throws {
+        let engine = AgentStateEngine()
+        try engine.ingest(feeds(.working, at: 0), at: start)
+        let previous = engine.snapshot
+        let now = start.addingTimeInterval(8)
+        let original = try XCTUnwrap(feeds(.needsAttention, at: 8)["local"])
+        try engine.ingest(["local": original], at: now)
+        let event = try XCTUnwrap(AgentAlertEvents.transitions(from: previous, to: engine.snapshot, at: now).first)
+        let view = try XCTUnwrap(engine.state.configuration.views.first)
+        XCTAssertNotNil(AgentAlertEvents.visibleRow(event, in: view, snapshot: engine.snapshot, at: now))
+
+        var replacement = original
+        replacement.snapshot?.sessions[0].title = "Replacement details"
+        try engine.ingest(["local": original, "mirror": replacement], at: now)
+        XCTAssertNil(AgentAlertEvents.visibleRow(event, in: view, snapshot: engine.snapshot, at: now))
+        try engine.ingest(["mirror": replacement], at: now)
+        XCTAssertNil(AgentAlertEvents.visibleRow(event, in: view, snapshot: engine.snapshot, at: now))
+    }
+
+    func testPreviewUsesTheAgentNameAndOnlyRecognizedActivity() {
+        var session = AgentSession(id: "session", provider: "codex", title: "Fixture Agent", project: "project",
+                                   state: .needsAttention, updatedAt: start, activity: "Approval needed")
+        var row = SessionRow(hostID: "host", hostName: "Fixture Mac", session: session)
+        let attention = AgentAlertEvents.preview(kind: .needsYou, row: row)
+        XCTAssertEqual(attention.notificationTitle, "Fixture Agent needs you")
+        XCTAssertEqual(attention.status, "Waiting for approval")
+        row.session.activity = "A raw command in a private path"
+        XCTAssertNil(AgentAlertEvents.preview(kind: .needsYou, row: row).status)
+        session.state = .finished
+        session.activity = "Turn completed"
+        row.session = session
+        let done = AgentAlertEvents.preview(kind: .done, row: row)
+        XCTAssertEqual(done.notificationTitle, "Fixture Agent finished")
+        XCTAssertEqual(done.status, "Turn completed")
+    }
+
     func testDoneUsesNewAuthoritativeReceiptAndPublishedView() throws {
         let engine = AgentStateEngine()
         try engine.ingest(feeds(.working, at: 0), at: start)
@@ -64,10 +100,10 @@ import FleetBridgeCore
         XCTAssertEqual(events.map(\.kind), [.done])
         let event = try XCTUnwrap(events.first)
         let view = try XCTUnwrap(engine.state.configuration.views.first)
-        XCTAssertTrue(AgentAlertEvents.visible(event, in: view, snapshot: done, at: now))
+        XCTAssertNotNil(AgentAlertEvents.visibleRow(event, in: view, snapshot: done, at: now))
         var unrelated = view
         unrelated.provider = "claude"
-        XCTAssertFalse(AgentAlertEvents.visible(event, in: unrelated, snapshot: done, at: now))
+        XCTAssertNil(AgentAlertEvents.visibleRow(event, in: unrelated, snapshot: done, at: now))
         XCTAssertTrue(AgentAlertEvents.transitions(from: done, to: done, at: now).isEmpty)
 
         let row = try XCTUnwrap(engine.agents(for: view, local: true, at: now).rows.first)
@@ -75,6 +111,6 @@ import FleetBridgeCore
                                           rowID:row.id, action:.reviewDone, revision:try XCTUnwrap(row.controls).revision)
         command.issuedAt = now
         try engine.apply(command, origin: .local(view), at: now)
-        XCTAssertFalse(AgentAlertEvents.visible(event, in: view, snapshot: engine.snapshot, at: now))
+        XCTAssertNil(AgentAlertEvents.visibleRow(event, in: view, snapshot: engine.snapshot, at: now))
     }
 }

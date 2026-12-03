@@ -8,6 +8,8 @@ struct AgentAlertEvent: Codable, Equatable, Sendable {
     let hostID: String
     let updatedAt: Date
     let observedAt: Date
+    // Alerts already queued by older versions can still use the generic message.
+    let sourceKey: String?
 
     var identity: String {
         let value = "\(kind.rawValue)|\(rowID)|\(updatedAt.timeIntervalSinceReferenceDate)"
@@ -26,52 +28,67 @@ enum AgentAlertEvents {
                                           uniquingKeysWith: max)
 
         let attention = currentRows.values.compactMap { row -> AgentAlertEvent? in
-            guard row.connected, row.session.state == .needsAttention, let baseline = advanced[row.hostID],
-                  fresh(row.session.updatedAt, at: now), row.session.updatedAt > baseline else { return nil }
+            guard row.connected, row.session.state == .needsAttention, let source = advanced[row.hostID],
+                  fresh(row.session.updatedAt, at: now), row.session.updatedAt > source.baseline else { return nil }
             if let prior = previousRows[row.id] {
                 guard prior.connected, prior.session.state != .needsAttention,
                       row.session.updatedAt > prior.session.updatedAt else { return nil }
             }
-            return event(.needsYou, row: row, at: now)
+            return event(.needsYou, row: row, sourceKey: source.key, at: now)
         }
         let done = current.state.completions.pending.compactMap { receipt -> AgentAlertEvent? in
-            guard let baseline = advanced[receipt.hostID], receipt.observedAt == now,
+            guard let source = advanced[receipt.hostID], receipt.observedAt == now,
                   previousReceipts[receipt.id].map({ $0 < receipt.session.updatedAt }) ?? true,
                   let row = currentRows[receipt.id], row.connected,
                   row.session.backgroundCompletionCandidate.state == .finished,
-                  fresh(receipt.session.updatedAt, at: now), receipt.session.updatedAt > baseline else { return nil }
-            return event(.done, row: receipt.row, at: now)
+                  fresh(receipt.session.updatedAt, at: now), receipt.session.updatedAt > source.baseline else { return nil }
+            return event(.done, row: receipt.row, sourceKey: source.key, at: now)
         }
         return (attention + done).sorted { $0.identity < $1.identity }
     }
 
-    static func visible(_ event: AgentAlertEvent, in view: AgentView, snapshot: FleetBridgeSnapshot, at now: Date) -> Bool {
-        guard view.published, snapshot.state.feeds.values.contains(where: {
-            $0.connected && $0.snapshot?.host.id == event.hostID && ($0.snapshot.map { fresh($0.generatedAt, at: now) } ?? false)
-        }), let row = snapshot.rows(for: view, at: now).first(where: { $0.id == event.rowID && $0.connected }) else { return false }
+    static func visibleRow(_ event: AgentAlertEvent, in view: AgentView, snapshot: FleetBridgeSnapshot, at now: Date) -> SessionRow? {
+        let sources = snapshot.state.feeds.filter { $0.value.connected && $0.value.snapshot?.host.id == event.hostID }
+        guard view.published, sources.count == 1, let source = sources.first,
+              event.sourceKey.map({ $0 == source.key }) ?? true,
+              let observedAt = source.value.snapshot?.generatedAt, fresh(observedAt, at: now),
+              let row = snapshot.rows(for: view, at: now).first(where: { $0.id == event.rowID && $0.connected }),
+              row.session.updatedAt == event.updatedAt else { return nil }
         switch event.kind {
-        case .needsYou:
-            return row.session.state == .needsAttention && row.session.updatedAt == event.updatedAt
-        case .done:
-            return row.completionPending && row.session.updatedAt == event.updatedAt
+        case .needsYou: return row.session.state == .needsAttention ? row : nil
+        case .done: return row.completionPending ? row : nil
         }
     }
 
-    private static func event(_ kind: AgentAlertKind, row: SessionRow, at now: Date) -> AgentAlertEvent {
-        AgentAlertEvent(kind: kind, rowID: row.id, hostID: row.hostID, updatedAt: row.session.updatedAt, observedAt: now)
+    static func preview(kind: AgentAlertKind, row: SessionRow) -> AgentNotificationPreview {
+        let status: String?
+        switch (kind, row.session.activity) {
+        case (.needsYou, "Approval needed"): status = "Waiting for approval"
+        case (.needsYou, "Input needed"): status = "Waiting for input"
+        case (.needsYou, "Background agent needs input"): status = "Background agent needs input"
+        case (.done, "Turn completed"): status = "Turn completed"
+        default: status = nil
+        }
+        return AgentNotificationPreview(agentName: row.session.title, kind: kind, status: status)
     }
 
-    private static func advancingSources(from previous: FleetBridgeSnapshot, to current: FleetBridgeSnapshot, at now: Date) -> [String: Date] {
+    private static func event(_ kind: AgentAlertKind, row: SessionRow, sourceKey: String, at now: Date) -> AgentAlertEvent {
+        AgentAlertEvent(kind: kind, rowID: row.id, hostID: row.hostID, updatedAt: row.session.updatedAt,
+                        observedAt: now, sourceKey: sourceKey)
+    }
+
+    private static func advancingSources(from previous: FleetBridgeSnapshot, to current: FleetBridgeSnapshot, at now: Date) -> [String: (key: String, baseline: Date)] {
         // Ambiguous sources for the same machine cannot prove a transition.
         let connected = current.state.feeds.filter { $0.value.connected }
         let hosts = Dictionary(grouping: connected.values.compactMap { $0.snapshot?.host.id }, by: { $0 })
-        var sources: [String: Date] = [:]
+        let previousHosts = Dictionary(grouping: previous.state.feeds.values.filter(\.connected).compactMap { $0.snapshot?.host.id }, by: { $0 })
+        var sources: [String: (key: String, baseline: Date)] = [:]
         for (key, feed) in connected {
-            guard let after = feed.snapshot, hosts[after.host.id]?.count == 1,
+            guard let after = feed.snapshot, hosts[after.host.id]?.count == 1, previousHosts[after.host.id]?.count == 1,
                   let old = previous.state.feeds[key], old.connected, let before = old.snapshot,
                   before.host.id == after.host.id, after.generatedAt > before.generatedAt,
                   fresh(before.generatedAt, at: now), fresh(after.generatedAt, at: now) else { continue }
-            sources[after.host.id] = before.generatedAt
+            sources[after.host.id] = (key, before.generatedAt)
         }
         return sources
     }

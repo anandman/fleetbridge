@@ -89,6 +89,7 @@ struct AgentNotificationQueue: Codable, Equatable {
     private var queue: AgentNotificationQueue?
     private var previous: FleetBridgeSnapshot?
     private var activeBinding: String?
+    private var pairingToken: String?
     private var drain: Task<Void, Never>?
 
     init(directory: URL, engine: AgentStateEngine) {
@@ -114,6 +115,7 @@ struct AgentNotificationQueue: Codable, Equatable {
         }
         if activeBinding != binding { previous = nil }
         activeBinding = binding
+        pairingToken = token
         guard let queue, queue.binding != binding else { return }
         do { try save(AgentNotificationQueue(binding: binding)) }
         catch { self.queue = nil }
@@ -135,7 +137,7 @@ struct AgentNotificationQueue: Codable, Equatable {
         let views = snapshot.state.configuration.views.filter(\.published)
         if !next.devices.isEmpty {
             for event in AgentAlertEvents.transitions(from: previous, to: snapshot, at: now) {
-                let matching = Set(views.filter { AgentAlertEvents.visible(event, in: $0, snapshot: snapshot, at: now) }.map(\.id))
+                let matching = Set(views.filter { AgentAlertEvents.visibleRow(event, in: $0, snapshot: snapshot, at: now) != nil }.map(\.id))
                 let recipients = next.devices.filter { _, device in
                     let options = device.options
                     return matching.contains(options.viewID) && options.includes(event.kind) && sender.configured(for: options.environment)
@@ -173,9 +175,15 @@ struct AgentNotificationQueue: Codable, Equatable {
             guard now.timeIntervalSince(delivery.event.observedAt) < 120, now >= delivery.event.observedAt,
                   let device = next.devices[delivery.deviceID], device.options.includes(delivery.event.kind),
                   let view = engine.state.configuration.views.first(where: { $0.id == device.options.viewID }),
-                  AgentAlertEvents.visible(delivery.event, in: view, snapshot: engine.snapshot, at: now) else { continue }
+                  let row = AgentAlertEvents.visibleRow(delivery.event, in: view, snapshot: engine.snapshot, at: now) else { continue }
+            let sealedPreview: String?
+            if delivery.event.sourceKey != nil, let pairingToken {
+                sealedPreview = try? AgentAlertEvents.preview(kind: delivery.event.kind, row: row).seal(pairingToken: pairingToken)
+            } else {
+                sealedPreview = nil
+            }
             let result = await sender.deliver(delivery.event.kind, id: delivery.id, token: device.options.deviceToken,
-                                              environment: device.options.environment, at: now)
+                                              environment: device.options.environment, at: now, sealedPreview: sealedPreview)
             switch result {
             case .accepted: log.info("APNs accepted an agent alert.")
             case .invalidToken: log.info("APNs rejected a stale device registration.")

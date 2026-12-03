@@ -12,9 +12,12 @@ public struct PhonePairing:Codable,Equatable,Sendable {
               host.range(of:"^[A-Za-z0-9-]+(?:[.][A-Za-z0-9-]+)+$",options:.regularExpression) != nil,
               parts.user==nil,parts.password==nil,parts.query==nil,parts.fragment==nil,
               parts.port==nil || parts.port==443 || parts.port==9443,
-              token.range(of:"^[A-Za-z0-9_-]{43}$",options:.regularExpression) != nil,
+              Self.isValidToken(token),
               parts.url != nil else {throw WidgetFeedError.invalid}
         format="dev.wokintosh.pairing";version=1;self.endpoint=endpoint;self.token=token
+    }
+    static func isValidToken(_ token:String)->Bool {
+        token.utf8.count==43 && token.range(of:"^[A-Za-z0-9_-]{43}$",options:.regularExpression) != nil
     }
     private enum CodingKeys:String,CodingKey {case format,version,endpoint,token}
     public init(from decoder:Decoder)throws {
