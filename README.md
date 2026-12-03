@@ -14,7 +14,7 @@ One backend carries the existing machine, Music and Calendar snapshot payloads. 
 
 `FleetBridgeCore` contains portable models, rendering/tracking, protocol-1 mobile contracts and clients. `FleetBridgeMacTransport` contains SSH/process/Python and explicit collector installation transport. `FleetBridgeRuntime` contains the authority, polling and HTTP service. `FleetBridgeHosting` installs and connects to the shared user service. `CollectorResources` contains the canonical Python collector. The `fleetbridge` executable is macOS-only; iOS clients depend only on Core.
 
-Clients pin an immutable FleetBridge revision or release from `https://github.com/anandman/fleetbridge.git`. Minimum iOS/iPadOS version is 17. The original 0.1.0 release retains its `CommandoreCore` product through the old repository URL redirect. FleetBridge 0.3.1 bundles collector 2.1.4. The collector snapshot and mobile protocols remain version 1.
+Clients pin an immutable FleetBridge revision or release from `https://github.com/anandman/fleetbridge.git`. Minimum iOS/iPadOS version is 17. The original 0.1.0 release retains its `CommandoreCore` product through the old repository URL redirect. FleetBridge 0.3.2 bundles collector 2.1.5. Encrypted alert previews can identify a session for Commandore. The collector provides a private, on-demand Rex pane lookup for Mac navigation. The collector snapshot and mobile protocols remain version 1.
 
 ## Automatic installation
 

@@ -10,10 +10,12 @@ public struct AgentNotificationPreview: Codable, Equatable, Sendable {
     public let agentName: String
     public let kind: AgentAlertKind
     public let status: String?
+    public let route: AgentNotificationRoute?
 
-    public init(agentName: String, kind: AgentAlertKind, status: String? = nil) {
+    public init(agentName: String, kind: AgentAlertKind, status: String? = nil, route: AgentNotificationRoute? = nil) {
         self.agentName = Self.oneLine(agentName, maximumBytes: 480)
         self.kind = kind
+        self.route = route
         let line = status.map { Self.oneLine($0, maximumBytes: 128) }
         self.status = line == "" ? nil : line
     }
@@ -46,7 +48,7 @@ public struct AgentNotificationPreview: Codable, Equatable, Sendable {
     }
 
     private var valid: Bool {
-        guard !agentName.isEmpty, agentName == Self.oneLine(agentName, maximumBytes: 480) else { return false }
+        guard route?.isValid != false, !agentName.isEmpty, agentName == Self.oneLine(agentName, maximumBytes: 480) else { return false }
         return status.map { !$0.isEmpty && $0 == Self.oneLine($0, maximumBytes: 128) } ?? true
     }
 
@@ -69,5 +71,35 @@ public struct AgentNotificationPreview: Codable, Equatable, Sendable {
             space -= size
         }
         return line.trimmingCharacters(in: .whitespaces)
+    }
+}
+
+
+/// A sealed alert targets a list and a stable row identity without exposing the
+/// underlying session identifier or including a launch URL in APNs metadata.
+public struct AgentNotificationRoute: Codable, Equatable, Sendable {
+    public let publisherID: UUID
+    public let widgetID: UUID
+    private let rowDigest: String
+
+    public init(publisherID: UUID, widgetID: UUID, rowID: String) {
+        self.publisherID = publisherID
+        self.widgetID = widgetID
+        rowDigest = Self.digest(rowID)
+    }
+
+    fileprivate var isValid: Bool {
+        rowDigest.utf8.count == 64 && rowDigest.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+    }
+
+    public func resolve(in feed: PublishedWidgetFeed) -> PhoneRoute? {
+        guard isValid, feed.publisherID == publisherID,
+              let agents = feed.widgets.first(where: { $0.id == widgetID })?.agents,
+              let row = (agents.rows + (agents.earlierRows ?? [])).first(where: { Self.digest($0.id) == rowDigest }) else { return nil }
+        return PhoneRoute(publisherID: publisherID, widgetID: widgetID, rowID: row.id)
+    }
+
+    private static func digest(_ rowID: String) -> String {
+        SHA256.hash(data: Data(rowID.utf8)).map { String(format: "%02x", $0) }.joined()
     }
 }

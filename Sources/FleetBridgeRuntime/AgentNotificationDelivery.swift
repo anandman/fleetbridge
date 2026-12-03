@@ -178,7 +178,10 @@ struct AgentNotificationQueue: Codable, Equatable {
                   let row = AgentAlertEvents.visibleRow(delivery.event, in: view, snapshot: engine.snapshot, at: now) else { continue }
             let sealedPreview: String?
             if delivery.event.sourceKey != nil, let pairingToken {
-                sealedPreview = try? AgentAlertEvents.preview(kind: delivery.event.kind, row: row).seal(pairingToken: pairingToken)
+                let route = AgentNotificationRoute(publisherID: engine.state.configuration.publishing.publisherID,
+                                                   widgetID: view.id, rowID: row.id)
+                sealedPreview = try? AgentAlertEvents.preview(kind: delivery.event.kind, row: row, route: route)
+                    .seal(pairingToken: pairingToken)
             } else {
                 sealedPreview = nil
             }

@@ -60,7 +60,7 @@ enum AgentAlertEvents {
         }
     }
 
-    static func preview(kind: AgentAlertKind, row: SessionRow) -> AgentNotificationPreview {
+    static func preview(kind: AgentAlertKind, row: SessionRow, route: AgentNotificationRoute? = nil) -> AgentNotificationPreview {
         let status: String?
         switch (kind, row.session.activity) {
         case (.needsYou, "Approval needed"): status = "Waiting for approval"
@@ -69,7 +69,7 @@ enum AgentAlertEvents {
         case (.done, "Turn completed"): status = "Turn completed"
         default: status = nil
         }
-        return AgentNotificationPreview(agentName: row.session.title, kind: kind, status: status)
+        return AgentNotificationPreview(agentName: row.session.title, kind: kind, status: status, route: route)
     }
 
     private static func event(_ kind: AgentAlertKind, row: SessionRow, sourceKey: String, at now: Date) -> AgentAlertEvent {
