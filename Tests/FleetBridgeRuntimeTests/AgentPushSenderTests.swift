@@ -89,6 +89,33 @@ import FleetBridgeCore
         XCTAssertTrue(key.publicKey.isValidSignature(signature, for: Data("\(jwt[0]).\(jwt[1])".utf8)))
     }
 
+    func testAPNsPayloadKeepsTheNameAndStatusInsideTheEncryptedPreview() async throws {
+        let directory = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        defer { PushURLProtocol.stub.reset() }
+        try install(P256.Signing.PrivateKey(), in: directory)
+        let sender = AgentPushSender(directory: directory, protocolClasses: [PushURLProtocol.self])
+        PushURLProtocol.stub.respond(status: 200)
+        let pairing = String(repeating: "A", count: 43)
+        let privateName = "Private Fixture Agent"
+        let privateStatus = "Waiting for approval"
+        let preview = AgentNotificationPreview(agentName: privateName, kind: .needsYou, status: privateStatus)
+        let result = await sender.deliver(.needsYou, id: eventID, token: deviceToken, environment: .sandbox, at: now,
+                                          sealedPreview: try preview.seal(pairingToken: pairing))
+        XCTAssertEqual(result, .accepted)
+        let body = try XCTUnwrap(PushURLProtocol.stub.requests.first?.httpBody)
+        let text = try XCTUnwrap(String(data: body, encoding: .utf8))
+        XCTAssertFalse(text.contains(privateName))
+        XCTAssertFalse(text.contains(privateStatus))
+        let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        XCTAssertEqual(Set(payload.keys), ["aps", AgentNotificationPreview.payloadKey])
+        let aps = try XCTUnwrap(payload["aps"] as? [String: Any])
+        XCTAssertEqual(aps["mutable-content"] as? Int, 1)
+        XCTAssertEqual((aps["alert"] as? [String: String])?["title"], "Agent needs your attention")
+        let sealed = try XCTUnwrap(payload[AgentNotificationPreview.payloadKey] as? String)
+        XCTAssertEqual(try AgentNotificationPreview.open(sealed, pairingToken: pairing), preview)
+    }
+
     func testOnlyExplicitAPNsTokenRejectionsInvalidateDeviceTokens() async throws {
         let directory = temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }

@@ -47,7 +47,8 @@ public enum AgentPushResult: Equatable, Sendable {
         try ServicePrivateFiles.write(JSONEncoder().encode(file), to: CredentialFile.url(in: directory), maximumBytes: CredentialFile.maximumBytes)
     }
 
-    public func deliver(_ kind: AgentAlertKind, id: UUID, token: String, environment: AgentPushEnvironment, at now: Date) async -> AgentPushResult {
+    public func deliver(_ kind: AgentAlertKind, id: UUID, token: String, environment: AgentPushEnvironment, at now: Date,
+                        sealedPreview: String? = nil) async -> AgentPushResult {
         let timestamp = now.timeIntervalSince1970
         guard let credentials = matchingCredentials(for: environment), timestamp >= 1,
               let issuedAt = Int64(exactly: timestamp.rounded(.down)),
@@ -71,7 +72,9 @@ public enum AgentPushResult: Equatable, Sendable {
             // The alert describes current state, so request immediate-only delivery.
             request.setValue("0", forHTTPHeaderField: "apns-expiration")
             request.setValue(id.uuidString.lowercased(), forHTTPHeaderField: "apns-collapse-id")
-            request.httpBody = try JSONEncoder().encode(AlertPayload(kind: kind))
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = .withoutEscapingSlashes
+            request.httpBody = try encoder.encode(AlertPayload(kind: kind, sealedPreview: sealedPreview))
             return try await send(request)
         } catch {
             return .failed
@@ -149,16 +152,31 @@ public enum AgentPushResult: Equatable, Sendable {
                 let body: String
             }
             let alert: Alert
-        }
-        let aps: APS
+            let mutableContent: Int?
 
-        init(kind: AgentAlertKind) {
+            enum CodingKeys: String, CodingKey {
+                case alert
+                case mutableContent = "mutable-content"
+            }
+        }
+
+        let aps: APS
+        let sealedPreview: String?
+
+        enum CodingKeys: String, CodingKey {
+            case aps
+            case sealedPreview = "commandore-preview-v1"
+        }
+
+        init(kind: AgentAlertKind, sealedPreview: String?) {
             let title: String
             switch kind {
             case .needsYou: title = "Agent needs your attention"
             case .done: title = "Agent finished"
             }
-            aps = APS(alert: APS.Alert(title: title, body: "Open Commandore to view your agents."))
+            self.sealedPreview = sealedPreview
+            aps = APS(alert: APS.Alert(title: title, body: "Open Commandore to view your agents."),
+                      mutableContent: sealedPreview == nil ? nil : 1)
         }
     }
 }

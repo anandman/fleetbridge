@@ -14,7 +14,7 @@ One backend carries the existing machine, Music and Calendar snapshot payloads. 
 
 `FleetBridgeCore` contains portable models, rendering/tracking, protocol-1 mobile contracts and clients. `FleetBridgeMacTransport` contains SSH/process/Python and explicit collector installation transport. `FleetBridgeRuntime` contains the authority, polling and HTTP service. `FleetBridgeHosting` installs and connects to the shared user service. `CollectorResources` contains the canonical Python collector. The `fleetbridge` executable is macOS-only; iOS clients depend only on Core.
 
-Clients pin an immutable FleetBridge revision or release from `https://github.com/anandman/fleetbridge.git`. Minimum iOS/iPadOS version is 17. The original 0.1.0 release retains its `CommandoreCore` product through the old repository URL redirect. FleetBridge 0.3.0 bundles collector 2.1.4. The collector snapshot and mobile protocols remain version 1.
+Clients pin an immutable FleetBridge revision or release from `https://github.com/anandman/fleetbridge.git`. Minimum iOS/iPadOS version is 17. The original 0.1.0 release retains its `CommandoreCore` product through the old repository URL redirect. FleetBridge 0.3.1 bundles collector 2.1.4. The collector snapshot and mobile protocols remain version 1.
 
 ## Automatic installation
 
@@ -35,7 +35,7 @@ Existing Tailscale configuration and pairing continue to work after migration. C
 
 FleetBridge can send Apple Push Notification service (APNs) alerts when an agent newly needs attention or gets a new unread Done notice. Each category is off by default and opted into separately on each device, for its selected published Agent list. The first snapshot after startup or reconnection establishes a baseline. Alerts already reviewed or no longer current are dropped before sending. FleetBridge does not request delayed delivery from Apple. A device that has been away for 30 days renews its registration when Commandore next opens.
 
-Only a generic alert and the Apple device token go to APNs. The existing private feed supplies session names and content when you open Commandore. Push credentials and subscriptions live in owner-only files in the service's data directory and are excluded from exports. Disabling publishing or rotating the pairing key revokes the current subscriptions.
+APNs receives the device token, a generic alert and an encrypted preview. Commandore 1.0.3 decodes the agent name and a short verified status on the device using the existing pairing. Older clients and devices that cannot decode the preview show the generic alert. The preview omits transcripts and raw commands. Push credentials and subscriptions live in owner-only files in the service's data directory and are excluded from exports. Disabling publishing or rotating the pairing key revokes the current subscriptions.
 
 To enable delivery, use a push-enabled Commandore build you sign with an Apple developer team and create an APNs key for its exact application identifier and environment. Use `sandbox` for an Apple Development build and `production` for distribution. Keep the downloaded key outside the repository and protect it with `chmod 600`.
 
