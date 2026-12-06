@@ -27,12 +27,14 @@ public struct SharedMusic:Codable,Equatable,Sendable {
     public var position:Double
     public var duration:Double
     public var artworkBase64:Data?
-    public init(info:NowPlayingInfo,available:Bool,at date:Date,artwork:Data?=nil) {
+    public var controlID: String?
+    public init(info:NowPlayingInfo,available:Bool,at date:Date,artwork:Data?=nil,controlID:String?=nil) {
         self.available=available;updatedAt=available ? info.updatedAt : date;status=sharedText(info.status)
         title=available ? sharedText(info.title) : "";artist=available ? sharedText(info.artist) : "";album=available ? sharedText(info.album) : ""
         duration=available && info.duration.isFinite ? min(604800,max(0,info.duration)) : 0
         position=available && info.position.isFinite ? min(duration,max(0,info.position)) : 0
         isPlaying=available && !title.isEmpty && info.isPlaying
+        self.controlID = available && FleetMusicCommand.validControlID(controlID) ? controlID : nil
         artworkBase64=available && (artwork?.count ?? 0)<=Self.maximumArtworkBytes ? artwork : nil
     }
     public var isValid:Bool {
@@ -82,13 +84,16 @@ public struct SharedSourcesSnapshot:Codable,Equatable,Sendable {
     public var generatedAt:Date
     public var music:SharedMusic?
     public var calendar:SharedCalendar?
-    public init(version:Int=1,generatedAt:Date,music:SharedMusic?=nil,calendar:SharedCalendar?=nil) {
+    public var calendarGeneratedAt: Date?
+    public var musicStartup: MusicStartup?
+    public init(version:Int=1,generatedAt:Date,music:SharedMusic?=nil,calendar:SharedCalendar?=nil,calendarGeneratedAt:Date?=nil,musicStartup:MusicStartup?=nil) {
         self.version=version;self.generatedAt=generatedAt;self.music=music;self.calendar=calendar
+        self.calendarGeneratedAt=calendarGeneratedAt;self.musicStartup=musicStartup
     }
     public var isValid:Bool {version == 1 && generatedAt.timeIntervalSince1970.isFinite && (music?.isValid ?? true) && (calendar?.isValid ?? true)}
 }
 
-public enum RemoteSourceState:Equatable,Sendable {case ready,notShared,unavailable,stale,offline}
+public enum RemoteSourceState:String,Codable,Sendable {case ready,notShared,unavailable,stale,offline}
 public struct RemoteSourceStatus:Equatable,Sendable {
     public var name:String
     public var state:RemoteSourceState
@@ -119,10 +124,14 @@ public struct NativeWidgetSourceLayout:Equatable,Sendable {
 }
 public struct MusicSourcePresentation:Equatable,Sendable {
     public var info:NowPlayingInfo
-    /// nil means local; only local sources may offer playback controls.
     public var source:RemoteSourceStatus?
-    public init(info:NowPlayingInfo,source:RemoteSourceStatus?=nil) {self.info=info;self.source=source}
-    public var allowsPlayback:Bool {source == nil}
+    public var controlID: String?
+    public init(info:NowPlayingInfo,source:RemoteSourceStatus?=nil,controlID:String?=nil) {
+        self.info=info;self.source=source;self.controlID=controlID
+    }
+    public var allowsPlayback:Bool {
+        source == nil || (source?.state == .ready && FleetMusicCommand.validControlID(controlID))
+    }
 }
 public struct CalendarSourcePresentation:Equatable,Sendable {
     public var info:CalendarInfo
@@ -137,26 +146,26 @@ public enum NativeSourcePresentation {
         let feed=feeds.values.first{$0.snapshot?.host.id == hostID}
         let publication=feed?.snapshot?.sharedSources
         let music=publication?.music
-        var status=status(feed:feed,publication:publication,present:music != nil,available:music?.available ?? false,updatedAt:music?.updatedAt,at:now)
-        var info=music?.info ?? NowPlayingInfo(status:"Enable Now Playing sharing in Wokintosh on \(status.name), and update its collector to 1.3 or later.")
+        var status=status(feed:feed,publication:publication,generatedAt:publication?.generatedAt,present:music != nil,available:music?.available ?? false,updatedAt:music?.updatedAt,at:now)
+        var info=music?.info ?? NowPlayingInfo(status:"Enable Now Playing sharing on \(status.name), then update its collector in Machines.")
         if status.state != .ready {info.isPlaying=false}
         if status.state == .notShared {status.updatedAt=nil}
-        return MusicSourcePresentation(info:info,source:status)
+        return MusicSourcePresentation(info:info,source:status,controlID:status.state == .ready ? music?.controlID : nil)
     }
     public static func calendar(hostID:String,feeds:[String:FeedStatus],at now:Date=Date())->CalendarSourcePresentation {
         let feed=feeds.values.first{$0.snapshot?.host.id == hostID}
         let publication=feed?.snapshot?.sharedSources
         let calendar=publication?.calendar
-        let status=status(feed:feed,publication:publication,present:calendar != nil,available:calendar?.available ?? false,updatedAt:calendar?.updatedAt,at:now)
+        let status=status(feed:feed,publication:publication,generatedAt:publication?.calendarGeneratedAt ?? publication?.generatedAt,present:calendar != nil,available:calendar?.available ?? false,updatedAt:calendar?.updatedAt,at:now)
         let info=calendar?.info ?? CalendarInfo(status:"Enable selected calendar sharing in Wokintosh on \(status.name), and update its collector to 1.3 or later.")
         return CalendarSourcePresentation(info:info,source:status)
     }
-    private static func status(feed:FeedStatus?,publication:SharedSourcesSnapshot?,present:Bool,available:Bool,updatedAt:Date?,at now:Date)->RemoteSourceStatus {
+    private static func status(feed:FeedStatus?,publication:SharedSourcesSnapshot?,generatedAt:Date?,present:Bool,available:Bool,updatedAt:Date?,at now:Date)->RemoteSourceStatus {
         let name=feed?.displayName ?? "Selected machine"
         let state:RemoteSourceState
         if feed?.connected != true {state = .offline}
         else if !present || publication?.isValid != true {state = .notShared}
-        else if !fresh(publication?.generatedAt,at:now) || !fresh(updatedAt,at:now) {state = .stale}
+        else if !fresh(generatedAt,at:now) || !fresh(updatedAt,at:now) {state = .stale}
         else {state = available ? .ready : .unavailable}
         return RemoteSourceStatus(name:name,state:state,updatedAt:updatedAt)
     }

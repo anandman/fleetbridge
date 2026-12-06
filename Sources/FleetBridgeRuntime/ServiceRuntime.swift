@@ -101,6 +101,9 @@ import FleetBridgeMacTransport
     }
     private func adminRequest(_ request:ServiceHTTPRequest,router:ServiceRouter)async->ServiceHTTPResult {
         guard !shuttingDown else {return ServiceHTTPResult(status:503,message:"Unavailable")}
+        if request.method=="POST",request.path=="/v1/now-playing" {
+            return await router.respondToNowPlayingControl(request,perform:polling.controlNowPlaying)
+        }
         let wasPublishing=engine.state.configuration.publishing.enabled
         let reply=router.respond(to:request)
         if reply.status==200,request.method=="POST",["/v1/configuration","/v1/migration","/v1/access-key"].contains(request.path) {

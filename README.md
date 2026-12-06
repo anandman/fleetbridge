@@ -8,13 +8,13 @@ FleetBridge collects machine and coding-agent status and provides one shared age
 - **Collectors:** Python 3.10+ standard library, macOS or Linux. Observe Claude Code, Codex, Antigravity and OpenCode plus CPU, RAM and disks. Antigravity/OpenCode remain Untested. Collector and hook identifiers stay compatible with existing installations; polling never installs hooks.
 - **Clients:** Wokintosh is the Mac dashboard. Commandore Alpha is the iPhone/iPad app and widgets. Both use the same state. Collectors automatically discover a running local Rex server on macOS and Linux and can read OSC 7501 status. Opt-in Needs You and Done push alerts are available in push-enabled Commandore builds.
 
-One backend carries the existing machine, Music and Calendar snapshot payloads. For this MVP, native Music/Calendar readers and permissions remain in Wokintosh on source Macs. Those source apps must keep running to refresh shared native data; quitting the display-side Wokintosh does not stop collection or Agent publishing. Remote music control is not implemented.
+One backend carries machine, Now Playing, and Calendar snapshots. The standalone macOS Now Playing helper and Linux MPRIS source work in the source user's login session. Wokintosh continues to read and share Calendar on source Macs. Quitting the display-side Wokintosh leaves FleetBridge collection and Agent publishing active.
 
 ## Packages and versions
 
 `FleetBridgeCore` contains portable models, rendering/tracking, protocol-1 mobile contracts and clients. `FleetBridgeMacTransport` contains SSH/process/Python and explicit collector installation transport. `FleetBridgeRuntime` contains the authority, polling and HTTP service. `FleetBridgeHosting` installs and connects to the shared user service. `CollectorResources` contains the canonical Python collector. The `fleetbridge` executable is macOS-only; iOS clients depend only on Core.
 
-Clients pin an immutable FleetBridge revision or release from `https://github.com/anandman/fleetbridge.git`. Minimum iOS/iPadOS version is 17. The original 0.1.0 release retains its `CommandoreCore` product through the old repository URL redirect. FleetBridge 0.3.4 bundles collector 2.1.7. Encrypted alert previews can identify a session for Commandore. The collector provides a private, on-demand Rex pane lookup for Mac navigation. The collector also keeps goal records compact and recovers older automatic records that included background tasks. Claude background handoffs keep a single active session and suppress mirrored completions from the original terminal. The collector snapshot and mobile protocols remain version 1.
+Clients pin an immutable FleetBridge revision or release from `https://github.com/anandman/fleetbridge.git`. Minimum iOS/iPadOS version is 17. The original 0.1.0 release retains its `CommandoreCore` product through the old repository URL redirect. FleetBridge 0.3.5 bundles collector 2.1.8. Encrypted alert previews can identify a session for Commandore. The collector provides a private, on-demand Rex pane lookup for Mac navigation. The collector also keeps goal records compact and recovers older automatic records that included background tasks. Claude background handoffs keep a single active session and suppress mirrored completions from the original terminal. The collector snapshot and mobile protocols remain version 1.
 
 ## Automatic installation
 
@@ -30,6 +30,22 @@ The service has two authenticated **loopback-only** listeners:
 - Local administration: an ephemeral loopback port and a separate random credential in private `data/service.json`. The phone key cannot read administration/state/configuration or install collectors. Never expose this port through Serve.
 
 Existing Tailscale configuration and pairing continue to work after migration. Credentials stay in Keychain. Bootstrap, registry, cache and state files are private; do not share them or commit them. The CLI `status` output omits credentials. Feed 1 MiB/action 16 KiB/admin-request 1 MiB limits and stale/idempotent action checks are enforced. State commits finish before successful acknowledgement. A disconnected source retains its original observation time and is reported offline.
+
+## Now Playing on Mac and Linux
+
+A fleet with a Mac FleetBridge hub can read playback from Macs and MPRIS-compatible Linux players. Configure the source machine in Wokintosh's Machines tab and update its collector. Machines shows collector startup and Now Playing health independently.
+
+- **Mac source.** Open FleetBridge Sources on the source Mac. Open Apple Music, connect it from the source app and approve the macOS Automation prompt. Enable playback control there if other desktop clients should be able to send commands. With startup enabled, the source app opens in the background when that account logs in.
+- **Linux source.** From the account and session that owns your MPRIS player, run `wokintosh-agent now-playing-source enable`. The source starts as a systemd user service. Add `--allow-controls` to opt in to remote playback. Run `wokintosh-agent now-playing-source status` to inspect it. The source requires a systemd user session and `busctl`.
+
+Select the machine in a Wokintosh Now Playing widget. On a Linux machine that can SSH into the FleetBridge hub's owner account, use the same collector as a desktop client. The listing includes source IDs, current track, playback state, and when each source last updated.
+
+```sh
+wokintosh-agent now-playing --hub example-hub
+wokintosh-agent now-playing --hub example-hub --host-id SOURCE_ID --action pause
+```
+
+Available actions are `play`, `pause`, `next`, and `previous`. A source can enable metadata sharing on its own. It handles each requested action only while controls remain enabled and the selected source is current. The hub uses its local administration interface for these desktop requests. Linux reaches it through the existing trusted SSH login. No pairing or administration key needs to be copied to Linux. Native source settings stay on the source account and outside setup exports.
 
 ## Commandore push notifications
 
