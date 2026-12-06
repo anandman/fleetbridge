@@ -39,20 +39,31 @@ public final class FleetBridgeClient:@unchecked Sendable {
         let data=try await request("v1/agent-actions",body:body,action:true)
         do {return try decodeSnapshot(data)} catch {throw AgentControlError.unconfirmed}
     }
+    public func nowPlaying() async throws -> [FleetMusicSource] {
+        try JSONDecoder().decode([FleetMusicSource].self, from: await request("v1/now-playing"))
+    }
+
+    public func controlNowPlaying(_ command: FleetMusicCommand) async throws {
+        guard command.isValid else { throw FleetMusicError.invalid }
+        let data = try await request("v1/now-playing", body: JSONEncoder().encode(command), musicAction: true)
+        guard (try? JSONDecoder().decode([String: String].self, from: data)["status"]) == "ok" else {
+            throw FleetMusicError.unconfirmed
+        }
+    }
     private func decodeSnapshot(_ data:Data)throws->FleetBridgeSnapshot {
         let value=try JSONDecoder().decode(FleetBridgeSnapshot.self,from:data)
         guard value.protocolVersion==1,value.state.version==1 else {throw FleetBridgeError.unsupported}
         guard value.state.configuration.isValid,value.state.feeds.count<=129 else {throw FleetBridgeError.invalid}
         return value
     }
-    private func request(_ path:String,body:Data?=nil,action:Bool=false)async throws->Data {
+    private func request(_ path:String,body:Data?=nil,action:Bool=false,musicAction:Bool=false)async throws->Data {
         guard body?.count ?? 0 <= 1024*1024 else {throw FleetBridgeError.oversized}
         var request=URLRequest(url:registry.adminURL.appendingPathComponent(path))
         request.setValue("Bearer "+registry.adminToken,forHTTPHeaderField:"Authorization")
         request.setValue("application/json",forHTTPHeaderField:"Accept")
         request.setValue("no-store",forHTTPHeaderField:"Cache-Control")
         if let body {request.httpMethod="POST";request.httpBody=body;request.setValue("application/json",forHTTPHeaderField:"Content-Type")}
-        let operation=ServiceFetchOperation(action:action)
+        let operation=ServiceFetchOperation(action:action,musicAction:musicAction)
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation {operation.start(request,configuration:configuration,continuation:$0)}
         } onCancel: {operation.cancel()}
@@ -61,13 +72,14 @@ public final class FleetBridgeClient:@unchecked Sendable {
 
 private final class ServiceFetchOperation:NSObject,URLSessionDataDelegate,@unchecked Sendable {
     private let action:Bool
+    private let musicAction:Bool
     private let maximumBytes=64*1024*1024
     private let lock=NSLock()
     private var continuation:CheckedContinuation<Data,Error>?
     private var session:URLSession?
     private var bytes=Data()
     private var cancelled=false
-    init(action:Bool) {self.action=action;super.init()}
+    init(action:Bool,musicAction:Bool) {self.action=action;self.musicAction=musicAction;super.init()}
     func start(_ request:URLRequest,configuration:URLSessionConfiguration,continuation:CheckedContinuation<Data,Error>) {
         lock.lock();self.continuation=continuation
         if cancelled {lock.unlock();finish(.failure(CancellationError()));return}
@@ -88,7 +100,15 @@ private final class ServiceFetchOperation:NSObject,URLSessionDataDelegate,@unche
         guard http.statusCode==200 else {
             completionHandler(.cancel)
             let error:Error
-            if action {switch http.statusCode {case 409:error=AgentControlError.conflict;case 403:error=AgentControlError.disabled;case 400:error=AgentControlError.invalid;default:error=AgentControlError.unconfirmed}}
+            if musicAction {
+                switch http.statusCode {
+                case 400: error=FleetMusicError.invalid
+                case 403: error=FleetMusicError.disabled
+                case 409: error=FleetMusicError.changed
+                case 429: error=FleetMusicError.busy
+                default: error=FleetMusicError.unconfirmed
+                }
+            } else if action {switch http.statusCode {case 409:error=AgentControlError.conflict;case 403:error=AgentControlError.disabled;case 400:error=AgentControlError.invalid;default:error=AgentControlError.unconfirmed}}
             else {switch http.statusCode {case 409:error=FleetBridgeError.conflict;case 400:error=FleetBridgeError.invalid;case 413:error=FleetBridgeError.oversized;default:error=FleetBridgeError.unavailable}}
             finish(.failure(error));return
         }

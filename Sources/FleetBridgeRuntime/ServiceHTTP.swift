@@ -101,6 +101,9 @@ public enum ServiceInterface:Sendable {case mobile,admin}
                     return reply(200,"OK",try engine.feed(at:now).encoded())
                 }
             case .admin:
+                if ["GET","HEAD"].contains(request.method),request.path=="/v1/now-playing" {
+                    return reply(200,"OK",try JSONEncoder().encode(FleetMusicRouting.listing(in:engine.state,at:now)))
+                }
                 if ["GET","HEAD"].contains(request.method),request.path=="/v1/status" {
                     let status=statusProvider?() ?? ServiceStatus(instanceID:engine.snapshot.epoch,processID:ProcessInfo.processInfo.processIdentifier,startedAt:startedAt,lastPollAt:engine.state.feeds.values.compactMap(\.refreshedAt).max(),sourceCount:engine.state.feeds.count,publishingEnabled:engine.state.configuration.publishing.enabled)
                     return reply(200,"OK",try JSONEncoder().encode(status))
@@ -149,6 +152,27 @@ public enum ServiceInterface:Sendable {case mobile,admin}
             }
         } catch is DecodingError {return reply(400,"Bad Request")}
         catch {return reply(503,request.method=="POST" ? "Action Unconfirmed" : "Unavailable")}
+    }
+    func respondToNowPlayingControl(_ request:ServiceHTTPRequest,
+                                    perform:(FleetMusicCommand)async throws->Void)async->ServiceHTTPResult {
+        guard authorized(request) else {return reply(401,"Unauthorized")}
+        guard interface == .admin,request.method=="POST",request.path=="/v1/now-playing" else {return reply(404,"Not Found")}
+        guard request.body.count<=4096 else {return reply(413,"Request Too Large")}
+        guard let command=try? JSONDecoder().decode(FleetMusicCommand.self,from:request.body),command.isValid else {
+            return reply(400,"Bad Request")
+        }
+        do {
+            try await perform(command)
+            return reply(200,"OK",Data("{\"status\":\"ok\"}".utf8))
+        } catch let error as FleetMusicError {
+            switch error {
+            case .invalid:return reply(400,"Bad Request")
+            case .changed:return reply(409,"Source Changed")
+            case .disabled:return reply(403,"Playback Control Disabled")
+            case .busy:return reply(429,"Playback Busy")
+            case .unconfirmed:return reply(503,"Playback Unconfirmed")
+            }
+        } catch {return reply(503,"Playback Unconfirmed")}
     }
     private func reply(_ status:Int,_ message:String,_ body:Data?=nil)->ServiceHTTPResult {ServiceHTTPResult(status:status,message:message,body:body)}
     private func authorized(_ request:ServiceHTTPRequest)->Bool {

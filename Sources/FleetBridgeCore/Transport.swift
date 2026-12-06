@@ -22,9 +22,20 @@ public enum RemoteCommand {
     }
 
     public static func arguments(destination: String, collectorPath: String) -> [String]? {
+        collectorArguments(destination: destination, collectorPath: collectorPath, arguments: ["snapshot", "--json"])
+    }
+
+    public static func nowPlayingArguments(destination: String, collectorPath: String, command: FleetMusicCommand) -> [String]? {
+        guard command.isValid else { return nil }
+        return collectorArguments(destination: destination, collectorPath: collectorPath,
+                                  arguments: ["now-playing-control", command.action.rawValue, command.controlID])
+    }
+
+    private static func collectorArguments(destination: String, collectorPath: String, arguments: [String]) -> [String]? {
         guard isValidDestination(destination), isValidCollectorPath(collectorPath) else { return nil }
         let path = collectorPath.hasPrefix("~/") ? "\"$HOME\"/" + shellQuote(String(collectorPath.dropFirst(2))) : shellQuote(collectorPath)
-        return sshArguments(destination: destination, command: path + " snapshot --json")
+        // All call sites use fixed verbs and validate any variable arguments first.
+        return sshArguments(destination: destination, command: ([path] + arguments).joined(separator: " "))
     }
 
     public static func shellQuote(_ value: String) -> String { "'" + value.replacingOccurrences(of: "'", with: "'\"'\"'") + "'" }

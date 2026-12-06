@@ -28,14 +28,27 @@ import time
 import uuid
 from datetime import datetime, timezone, timedelta
 from contextlib import contextmanager
-from urllib.parse import urlsplit, parse_qsl, unquote
+from urllib.parse import urlsplit, parse_qsl, quote, unquote
 
-COLLECTOR_VERSION = '2.1.7'
+COLLECTOR_VERSION = '2.1.8'
 MAX_COLLECTOR_BYTES = 1024 * 1024
 
 MAX_LOG_BYTES = 2 * 1024 * 1024
 MAX_SHARED_SOURCES_BYTES = 1024 * 1024
 MAX_SHARED_ARTWORK_BYTES = 128 * 1024
+NOW_PLAYING_ACTIONS = {
+    'play': ('Play', 'CanPlay'), 'pause': ('Pause', 'CanPause'),
+    'next': ('Next', 'CanGoNext'), 'previous': ('Previous', 'CanGoPrevious'),
+}
+NOW_PLAYING_RESPONSES = ('ok', 'denied', 'unavailable', 'error')
+NOW_PLAYING_STARTUPS = ('atLogin', 'manual', 'approvalRequired')
+NOW_PLAYING_CONTROL_TIMEOUT = 4
+NOW_PLAYING_UNIT = 'fleetbridge-now-playing.service'
+DBUS_NAME = 'org.freedesktop.DBus'
+DBUS_PATH = '/org/freedesktop/DBus'
+MPRIS_PREFIX = 'org.mpris.MediaPlayer2.'
+MPRIS_PLAYER = MPRIS_PREFIX + 'Player'
+MPRIS_PATH = '/org/mpris/MediaPlayer2'
 STALE_SECONDS = 1800
 MARKER = 'wokintosh-observer'
 CACHE_VERSION = 5
@@ -2755,7 +2768,11 @@ def shared_source_base(value):
     return {field: value[field] for field in ('available', 'updatedAt', 'status')}
 
 
-def shared_music(value, generated_at, now):
+def now_playing_uuid(value):
+    return canonical_thread_id(value) if isinstance(value, str) and value == value.lower() else None
+
+
+def shared_music(value, generated_at, now, allow_controls=False):
     result = shared_source_base(value)
     if result is None:
         return None
@@ -2773,6 +2790,8 @@ def shared_music(value, generated_at, now):
     if any(not -30 <= (now - date).total_seconds() <= 90
            for date in (generated_at, shared_source_date(value['updatedAt']))):
         result['isPlaying'] = False
+    elif allow_controls and (target := now_playing_uuid(value.get('controlID'))):
+        result['controlID'] = target
     artwork = value.get('artworkBase64')
     if isinstance(artwork, str) and 0 < len(artwork) <= 4 * ((MAX_SHARED_ARTWORK_BYTES + 2) // 3):
         try:
@@ -2815,38 +2834,519 @@ def shared_calendar(value, now):
     return result
 
 
-def read_shared_sources(home, now):
-    """Read only a bounded, private, user-owned native publication; never native APIs."""
-    path = home / 'Library/Application Support/Wokintosh/shared-sources.json'
+def private_source_json(path, limit, directory=None):
     try:
         # O_NONBLOCK keeps a malicious FIFO from stalling collection before fstat;
         # O_NOFOLLOW checks the opened object rather than a racy path preflight.
-        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as stream:
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                              dir_fd=directory), 'rb') as stream:
             info = os.fstat(stream.fileno())
             if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or
-                    info.st_mode & 0o077 or info.st_size > MAX_SHARED_SOURCES_BYTES):
+                    info.st_mode & 0o077 or info.st_size > limit):
                 return None
-            data = stream.read(MAX_SHARED_SOURCES_BYTES + 1)
-        if len(data) > MAX_SHARED_SOURCES_BYTES:
-            return None
-        value = json.loads(data)
-        if not isinstance(value, dict) or type(value.get('version')) is not int or value['version'] != 1:
-            return None
-        generated_at = shared_source_date(value.get('generatedAt'))
-        if generated_at is None:
-            return None
-        result = {'version': 1, 'generatedAt': value['generatedAt']}
-        music = shared_music(value.get('music'), generated_at, now)
-        calendar = shared_calendar(value.get('calendar'), now)
-        if music is not None:
-            result['music'] = music
-        if calendar is not None:
-            result['calendar'] = calendar
-        return result
+            data = stream.read(limit + 1)
+        value = json.loads(data) if len(data) <= limit else None
+        return value if isinstance(value, dict) else None
     except (OSError, ValueError, TypeError, OverflowError, RecursionError):
-        # Absence and invalid publication are normal. Global errors affect goal
-        # completion reconciliation and must stay independent of native sharing.
         return None
+
+
+def source_version_one(value):
+    return value is not None and type(value.get('version')) is int and value['version'] == 1
+
+
+def now_playing_directory(home):
+    if platform.system() == 'Darwin':
+        return home / 'Library/Application Support/FleetBridge/Sources'
+    return home / '.local/state/fleetbridge/sources'
+
+
+@contextmanager
+def open_music_sources(home, create=False):
+    """Pin the private directory without following links below the selected home."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    directory = os.open(home, flags)
+    try:
+        for part in now_playing_directory(home).relative_to(home).parts:
+            if create:
+                try:
+                    os.mkdir(part, mode=0o700, dir_fd=directory)
+                except FileExistsError:
+                    pass
+            child = os.open(part, flags, dir_fd=directory)
+            os.close(directory)
+            directory = child
+        info = os.fstat(directory)
+        if info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise PermissionError('FleetBridge Sources must be a private user-owned directory')
+        yield directory
+    finally:
+        os.close(directory)
+
+
+def read_music_settings(directory):
+    value = private_source_json('music-settings.json', 4096, directory)
+    if value and type(value.get('enabled')) is bool and type(value.get('allowControls')) is bool:
+        return {'enabled': value['enabled'], 'allowControls': value['enabled'] and value['allowControls']}
+    return {'enabled': False, 'allowControls': False}
+
+
+def read_current_music(directory, now, allow_controls):
+    value = private_source_json('music.json', MAX_SHARED_SOURCES_BYTES, directory)
+    if not source_version_one(value) or (generated_at := shared_source_date(value.get('generatedAt'))) is None:
+        return None
+    music = shared_music(value.get('music'), generated_at, now, allow_controls)
+    result = {'version': 1, 'generatedAt': value['generatedAt']}
+    if music is not None:
+        result['music'] = music
+    if value.get('musicStartup') in NOW_PLAYING_STARTUPS:
+        result['musicStartup'] = value['musicStartup']
+    return result
+
+
+def read_shared_sources(home, now):
+    """Merge separately authorized music and legacy calendar without refreshing calendar dates."""
+    legacy = private_source_json(home / 'Library/Application Support/Wokintosh/shared-sources.json',
+                                 MAX_SHARED_SOURCES_BYTES)
+    result = None
+    if source_version_one(legacy) and (generated_at := shared_source_date(legacy.get('generatedAt'))) is not None:
+        result = {'version': 1, 'generatedAt': legacy['generatedAt']}
+        for key, value in (('music', shared_music(legacy.get('music'), generated_at, now)),
+                           ('calendar', shared_calendar(legacy.get('calendar'), now))):
+            if value is not None:
+                result[key] = value
+    try:
+        with open_music_sources(home) as directory:
+            # An explicit settings file claims music even if it is disabled or invalid.
+            os.stat('music-settings.json', dir_fd=directory, follow_symlinks=False)
+            settings = read_music_settings(directory)
+            if settings['enabled']:
+                current = read_current_music(directory, now, settings['allowControls'])
+                if not current or 'music' not in current:
+                    updated = stamp(now)
+                    current = {'version': 1, 'generatedAt': updated, 'music': {
+                        'available': False, 'updatedAt': updated, 'status': 'Now Playing helper is not reporting',
+                        'title': '', 'artist': '', 'album': '', 'isPlaying': False, 'position': 0, 'duration': 0,
+                    }}
+                if result is not None and 'calendar' in result:
+                    current['calendar'] = result['calendar']
+                    current['calendarGeneratedAt'] = result['generatedAt']
+                return current
+    except OSError:
+        if not os.path.lexists(now_playing_directory(home) / 'music-settings.json'):
+            return result
+    if result is not None:
+        had_music = result.pop('music', None)
+        if had_music is not None and 'calendar' not in result:
+            return None
+    return result
+
+
+def remove_source_file(directory, name):
+    try:
+        os.unlink(name, dir_fd=directory)
+    except FileNotFoundError:
+        pass
+
+
+def now_playing_control(home, action, target):
+    if action not in NOW_PLAYING_ACTIONS or not now_playing_uuid(target):
+        return 'denied'
+    try:
+        with open_music_sources(home) as directory:
+            if not read_music_settings(directory)['allowControls']:
+                return 'denied'
+            snapshot = read_current_music(directory, datetime.now(timezone.utc), allow_controls=True)
+            if not snapshot or snapshot.get('music', {}).get('controlID') != target:
+                return 'unavailable'
+            identity = str(uuid.uuid4())
+            request, response = identity + '.request', identity + '.response'
+            deadline = time.monotonic() + NOW_PLAYING_CONTROL_TIMEOUT
+            try:
+                provider_atomic_json(directory, request, {
+                    'version': 1, 'id': identity, 'target': target, 'action': action,
+                    'expiresAt': time.time() + NOW_PLAYING_CONTROL_TIMEOUT,
+                })
+                while (remaining := deadline - time.monotonic()) > 0:
+                    if not read_music_settings(directory)['allowControls']:
+                        return 'denied'
+                    value = private_source_json(response, 4096, directory)
+                    if source_version_one(value) and value.get('id') == identity and value.get('status') in NOW_PLAYING_RESPONSES:
+                        return value['status']
+                    time.sleep(min(0.05, remaining))
+            finally:
+                remove_source_file(directory, request)
+                remove_source_file(directory, response)
+    except FileNotFoundError:
+        return 'denied'
+    except OSError:
+        return 'unavailable'
+    return 'unavailable'
+
+
+def mpris_bus_address():
+    address = os.environ.get('DBUS_SESSION_BUS_ADDRESS')
+    if address:
+        # An address GUID, when supplied, pins the authenticated peer.
+        endpoint = address.partition(';')[0]
+        if re.fullmatch(r'unix:(?:path|abstract)=[^,;\s]+(?:,guid=[a-fA-F0-9]{32})?', endpoint):
+            return endpoint
+        return None
+    runtime = Path(os.environ.get('XDG_RUNTIME_DIR') or f'/run/user/{os.getuid()}')
+    return 'unix:path=' + quote(str(runtime / 'bus'), safe='/') if runtime.is_absolute() else None
+
+
+def mpris_call(address, deadline, *arguments):
+    return bounded_process_output(
+        ['busctl', '--user', '--address=' + address, '--json=short', '--timeout=500ms',
+         '--auto-start=no', '--allow-interactive-authorization=no', 'call', *arguments],
+        min(deadline, time.monotonic() + 0.6),
+    )
+
+
+def mpris_reply(address, deadline, signature, *arguments):
+    raw = mpris_call(address, deadline, *arguments)
+    try:
+        value = json.loads(raw) if raw else None
+        if isinstance(value, dict) and value.get('type') == signature:
+            data = value.get('data')
+            if isinstance(data, list) and len(data) == 1:
+                return data[0]
+    except (ValueError, RecursionError):
+        pass
+    return None
+
+
+def mpris_signal(properties, name, signature):
+    entry = properties.get(name)
+    if isinstance(entry, dict) and entry.get('type') == signature:
+        return entry.get('data')
+    return None
+
+
+def mpris_daemon_id(address, deadline):
+    value = mpris_reply(address, deadline, 's', DBUS_NAME, DBUS_PATH, DBUS_NAME, 'GetId')
+    return value if isinstance(value, str) and re.fullmatch(r'[a-f0-9]{32}', value) else None
+
+
+def mpris_owner(address, deadline, name):
+    owner = mpris_reply(address, deadline, 's', DBUS_NAME, DBUS_PATH, DBUS_NAME, 'GetNameOwner', 's', name)
+    return owner if isinstance(owner, str) and re.fullmatch(r':[A-Za-z0-9_.-]{1,254}', owner) else None
+
+
+def mpris_players(deadline):
+    address = mpris_bus_address()
+    if address is None:
+        return None, []
+    daemon_id = mpris_daemon_id(address, deadline)
+    if daemon_id is None:
+        return None, []
+    names = mpris_reply(address, deadline, 'as', DBUS_NAME, DBUS_PATH, DBUS_NAME, 'ListNames')
+    if not isinstance(names, list):
+        return None, []
+    players = []
+    candidates = sorted({name for name in names if isinstance(name, str) and len(name) <= 255
+                         and name.startswith(MPRIS_PREFIX)
+                         and re.fullmatch(r'[A-Za-z0-9_.-]+', name)})
+    if len(candidates) > 16:
+        return None, []
+    for name in candidates:
+        if time.monotonic() >= deadline:
+            return None, []  # A partial view cannot establish the preferred player.
+        if (owner := mpris_owner(address, deadline, name)) is None:
+            continue
+        props = mpris_reply(address, deadline, 'a{sv}', owner, MPRIS_PATH,
+                            DBUS_NAME + '.Properties', 'GetAll', 's', MPRIS_PLAYER)
+        if isinstance(props, dict):
+            playback = mpris_signal(props, 'PlaybackStatus', 's')
+            metadata = mpris_signal(props, 'Metadata', 'a{sv}')
+            if playback in ('Playing', 'Paused', 'Stopped') and isinstance(metadata, dict):
+                title = mpris_signal(metadata, 'xesam:title', 's')
+                if mpris_text(title):
+                    players.append(((address, daemon_id, name, owner), props, playback, metadata))
+    if players and mpris_daemon_id(address, deadline) != daemon_id:
+        return None, []
+    return (address, players) if time.monotonic() < deadline else (None, [])
+
+
+def mpris_text(value):
+    return provider_text(re.sub(r'[\x00-\x1f\x7f-\x9f]', ' ', value), 512) if isinstance(value, str) else ''
+
+
+def mpris_media_position(properties, name):
+    value = mpris_signal(properties, name, 'x')
+    return min(604800 * 1_000_000, max(0, value)) / 1_000_000 if type(value) is int else 0
+
+
+def mpris_music(properties, playback, metadata, updated):
+    duration = mpris_media_position(metadata, 'mpris:length')
+    artists = mpris_signal(metadata, 'xesam:artist', 'as')
+    return {
+        'available': True, 'updatedAt': updated, 'status': playback, 'isPlaying': playback == 'Playing',
+        'title': mpris_text(mpris_signal(metadata, 'xesam:title', 's')),
+        'artist': mpris_text(', '.join(mpris_text(artist) for artist in artists[:16])) if isinstance(artists, list) else '',
+        'album': mpris_text(mpris_signal(metadata, 'xesam:album', 's')),
+        'position': min(duration, mpris_media_position(properties, 'Position')), 'duration': duration,
+    }
+
+
+def music_requests(directory):
+    identities = []
+    with os.scandir(directory) as entries:
+        for index, entry in enumerate(entries):
+            if index >= 256:
+                break
+            identity, separator, suffix = entry.name.partition('.')
+            if not separator or not now_playing_uuid(identity):
+                continue
+            if suffix == 'request' and len(identities) < 4:
+                identities.append(identity)
+            elif suffix in ('processing', 'response'):
+                try:
+                    if entry.stat(follow_symlinks=False).st_mtime < time.time() - 120:
+                        remove_source_file(directory, entry.name)
+                except FileNotFoundError:
+                    pass
+    return identities
+
+
+class LinuxNowPlayingSource:
+    def __init__(self, home, startup='atLogin'):
+        self.home = home
+        self.startup = startup
+        self.player = None
+        self.track = None
+        self.target = None
+        self.next_sample = 0
+        self.last_settings = None
+
+    def poll(self):
+        with open_music_sources(self.home) as directory:
+            settings = read_music_settings(directory)
+            if not settings['enabled']:
+                self.player = self.track = self.target = None
+                remove_source_file(directory, 'music.json')
+                return False
+            requests = music_requests(directory)
+            sample_start = time.monotonic()
+            if not requests and sample_start < self.next_sample and settings == self.last_settings:
+                return True
+            self.next_sample = sample_start + 2
+            self.last_settings = settings
+            address, players = mpris_players(sample_start + 1.5)
+            updated = stamp(datetime.now(timezone.utc).replace(microsecond=0))
+            status = 'No MPRIS player is available' if address else 'MPRIS session bus is unavailable'
+            music = {
+                'available': False, 'updatedAt': updated, 'status': status,
+                'title': '', 'artist': '', 'album': '', 'isPlaying': False, 'position': 0, 'duration': 0,
+            }
+            capabilities = {}
+            selected = track = None
+            if players:
+                selected, capabilities, playback, metadata = min(players, key=lambda player: (
+                    ('Playing', 'Paused', 'Stopped').index(player[2]), player[0] != self.player, player[0][2]))
+                music = mpris_music(capabilities, playback, metadata, updated)
+                track_id = mpris_text(mpris_signal(metadata, 'mpris:trackid', 'o'))
+                track = (track_id, music['title'], music['artist'], music['album'], music['duration'])
+            # Recheck consent after D-Bus observation and before publication.
+            settings = read_music_settings(directory)
+            if not settings['enabled']:
+                self.player = self.track = self.target = None
+                remove_source_file(directory, 'music.json')
+                return False
+            if settings['allowControls'] and mpris_signal(capabilities, 'CanControl', 'b') is True:
+                if self.target is None or (self.player, self.track) != (selected, track):
+                    self.target = str(uuid.uuid4())
+                music['controlID'] = self.target
+            else:
+                self.target = None
+            self.player, self.track = selected, track
+            provider_atomic_json(directory, 'music.json', {
+                'version': 1, 'generatedAt': updated, 'music': music, 'musicStartup': self.startup,
+            })
+            for identity in requests:
+                self.handle_request(directory, identity, capabilities)
+            return True
+
+    def handle_request(self, directory, identity, capabilities):
+        processing = identity + '.processing'
+        try:
+            os.rename(identity + '.request', processing, src_dir_fd=directory, dst_dir_fd=directory)
+        except FileNotFoundError:
+            return
+        try:
+            request = private_source_json(processing, 4096, directory)
+            status = self.perform_control(directory, identity, request, capabilities)
+        finally:
+            remove_source_file(directory, processing)
+        provider_atomic_json(directory, identity + '.response', {'version': 1, 'id': identity, 'status': status})
+
+    def perform_control(self, directory, identity, request, capabilities):
+        if not source_version_one(request) or request.get('id') != identity:
+            return 'denied'
+        action, target, expires = request.get('action'), request.get('target'), request.get('expiresAt')
+        if (not isinstance(action, str) or action not in NOW_PLAYING_ACTIONS or not now_playing_uuid(target) or
+                type(expires) not in (int, float) or not time.time() < expires <= time.time() + 30 or
+                not read_music_settings(directory)['allowControls']):
+            return 'denied'
+        if self.player is None or self.target is None:
+            return 'unavailable'
+        if target != self.target:
+            return 'denied'
+        method, capability = NOW_PLAYING_ACTIONS[action]
+        if mpris_signal(capabilities, capability, 'b') is not True:
+            return 'unavailable'
+        address, daemon_id, name, owner = self.player
+        deadline = time.monotonic() + min(1, max(0, expires - time.time()))
+        if (mpris_owner(address, deadline, name) != owner or
+                mpris_daemon_id(address, deadline) != daemon_id or
+                not read_music_settings(directory)['allowControls']):
+            return 'unavailable'
+        if action in ('next', 'previous'):
+            # A second queued skip needs a new observation of the track.
+            self.target = None
+            self.next_sample = 0
+        reply = mpris_call(address, deadline, owner, MPRIS_PATH, MPRIS_PLAYER, method)
+        return 'ok' if reply is not None else 'error'
+
+
+@contextmanager
+def music_source_lock(directory, name):
+    fd = os.open(name, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=directory)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1 or info.st_mode & 0o077:
+            raise PermissionError('Unsafe Now Playing lock')
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+    finally:
+        os.close(fd)
+
+
+def systemd_now_playing_unit(home):
+    def escape(value):
+        value = value.replace('\\', '\\\\').replace('"', '\\"').replace('%', '%%').replace('$', '$$')
+        return '"' + value.replace('\n', '\\n').replace('\r', '\\r') + '"'
+
+    interpreter, collector, user_home = map(escape, (sys.executable, str(Path(__file__).resolve()), str(home)))
+    return (
+        '[Unit]\nDescription=FleetBridge Now Playing\n\n'
+        f'[Service]\nType=simple\nExecStart={interpreter} {collector} --home {user_home} now-playing-source run --at-login\n'
+        'Restart=on-failure\nRestartSec=2\nUMask=0077\n\n'
+        '[Install]\nWantedBy=default.target\n'
+    )
+
+
+def systemctl_now_playing(*arguments):
+    try:
+        return subprocess.run(['systemctl', '--user', *arguments], timeout=10,
+                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def manage_now_playing(home, operation, allow_controls=False, at_login=False):
+    if platform.system() != 'Linux':
+        raise ValueError('Manage this host’s Now Playing sharing with FleetBridge on macOS')
+    if operation == 'status':
+        try:
+            with open_music_sources(home) as directory:
+                state = read_music_settings(directory)
+        except FileNotFoundError:
+            state = {'enabled': False, 'allowControls': False}
+        return dict(state, startup='atLogin' if systemctl_now_playing('is-enabled', NOW_PLAYING_UNIT) else 'manual',
+                    active=systemctl_now_playing('is-active', NOW_PLAYING_UNIT))
+    if operation == 'run':
+        with open_music_sources(home) as directory:
+            with music_source_lock(directory, '.music-worker.lock'):
+                source = LinuxNowPlayingSource(home, 'atLogin' if at_login else 'manual')
+                while source.poll():
+                    time.sleep(0.2)
+        return None
+    with open_music_sources(home, create=operation in ('enable', 'disable')) as directory:
+        with music_source_lock(directory, '.music-management.lock'):
+            previous = read_music_settings(directory)
+            unit = home / '.config/systemd/user' / NOW_PLAYING_UNIT
+            if operation == 'disable':
+                state = {'enabled': False, 'allowControls': False}
+                provider_atomic_json(directory, 'music-settings.json', state)
+                remove_source_file(directory, 'music.json')
+                if os.path.lexists(unit):
+                    stopped = systemctl_now_playing('disable', '--now', NOW_PLAYING_UNIT)
+                else:
+                    stopped = (not systemctl_now_playing('is-active', NOW_PLAYING_UNIT) or
+                               systemctl_now_playing('stop', NOW_PLAYING_UNIT))
+                if not stopped:
+                    raise ValueError('Sharing is disabled, but systemd could not stop the user service')
+                return dict(state, startup='manual')
+            elif operation == 'restart':
+                state = previous
+                if not state['enabled']:
+                    raise ValueError('Enable Now Playing sharing before restarting the user service')
+                if not systemctl_now_playing('restart', NOW_PLAYING_UNIT):
+                    raise ValueError('Could not restart the Now Playing systemd user service')
+                return dict(state, startup='atLogin' if systemctl_now_playing('is-enabled', NOW_PLAYING_UNIT) else 'manual')
+            else:
+                if not shutil.which('busctl'):
+                    raise ValueError('Now Playing requires busctl from systemd')
+                if not safe_home_path(unit, home):
+                    raise ValueError('Unsafe systemd user unit path')
+                unit.parent.mkdir(parents=True, exist_ok=True)
+                content = systemd_now_playing_unit(home.absolute())
+                fd, temporary = tempfile.mkstemp(prefix='.fleetbridge-', dir=unit.parent)
+                try:
+                    with os.fdopen(fd, 'w') as stream:
+                        stream.write(content)
+                    os.replace(temporary, unit)
+                finally:
+                    Path(temporary).unlink(missing_ok=True)
+                if (not systemctl_now_playing('daemon-reload') or
+                        not systemctl_now_playing('enable', NOW_PLAYING_UNIT)):
+                    raise ValueError('Could not enable the Now Playing systemd user service')
+                state = {'enabled': True, 'allowControls': allow_controls}
+                provider_atomic_json(directory, 'music-settings.json', state)
+                if not systemctl_now_playing('restart', NOW_PLAYING_UNIT):
+                    provider_atomic_json(directory, 'music-settings.json', previous)
+                    if not previous['enabled']:
+                        remove_source_file(directory, 'music.json')
+                        systemctl_now_playing('disable', '--now', NOW_PLAYING_UNIT)
+                    raise ValueError('Could not start the Now Playing systemd user service')
+    return dict(state, startup='atLogin')
+
+
+def remote_now_playing(hub, host_id, action):
+    if len(hub) > 255 or not re.fullmatch(
+            r'(?:[A-Za-z0-9_][A-Za-z0-9_.-]*@)?(?:[A-Za-z0-9_][A-Za-z0-9_.:-]*|\[[A-Fa-f0-9:]+\])', hub):
+        raise ValueError('Use a trusted SSH hostname or configured alias for --hub')
+    if (host_id is None) != (action is None):
+        raise ValueError('--host-id and --action must be supplied together')
+    if host_id is not None and (not host_id or len(host_id.encode('utf-8')) > 720 or
+                                re.search(r'[\x00-\x1f\x7f-\x9f]', host_id)):
+        raise ValueError('Invalid Now Playing host ID')
+    arguments = ['now-playing']
+    if action is not None:
+        arguments.extend(('--host-id', host_id, '--action', action))
+    login_script = (
+        'fleetbridge=$(/usr/libexec/PlistBuddy -c \'Print ProgramArguments:0\' '
+        '"$HOME/Library/LaunchAgents/dev.fleetbridge.service.plist") && '
+        'case "$fleetbridge" in /*) ;; *) exit 126 ;; esac && '
+        'exec "$fleetbridge" ' + shlex.join(arguments)
+    )
+    remote = shlex.join(['/bin/sh', '-c', login_script])
+    try:
+        result = subprocess.run(['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', '--', hub, remote],
+                                stdin=subprocess.DEVNULL, capture_output=True, timeout=20)
+        if result.stderr:
+            print(result.stderr.decode('utf-8', errors='replace').rstrip(), file=sys.stderr)
+        if len(result.stdout) <= MAX_SHARED_SOURCES_BYTES:
+            try:
+                return result.returncode, json.loads(result.stdout)
+            except (ValueError, RecursionError):
+                pass
+        return result.returncode or 1, {'status': 'unavailable'}
+    except (OSError, subprocess.SubprocessError):
+        return 1, {'status': 'unavailable'}
 
 
 def collector_revision(content):
@@ -3697,6 +4197,22 @@ def main(argv=None):
                          help='Explicitly consolidate Codex hooks.json into existing TOML hook tables, with full backups')
     refresh = sub.add_parser('refresh-observer', help='Explicitly update an existing managed observer copy with a backup')
     refresh.add_argument('--json', action='store_true')
+    control = sub.add_parser('now-playing-control', help='Request an opted-in action on this host’s current player')
+    control.add_argument('action')
+    control.add_argument('control_id')
+    source = sub.add_parser('now-playing-source', help='Manage this Linux user’s MPRIS sharing')
+    source_commands = source.add_subparsers(dest='operation', required=True)
+    enable = source_commands.add_parser('enable', help='Enable Now Playing with the systemd user service')
+    enable.add_argument('--allow-controls', action='store_true', help='Also opt into trusted playback controls')
+    source_commands.add_parser('disable', help='Disable sharing and stop the user service')
+    source_commands.add_parser('restart', help='Restart the enabled user service')
+    source_commands.add_parser('status', help='Show local sharing consent and user service status')
+    run = source_commands.add_parser('run', help='Run the opted-in source helper in the foreground')
+    run.add_argument('--at-login', action='store_true', help=argparse.SUPPRESS)
+    remote = sub.add_parser('now-playing', help='List or control FleetBridge Now Playing sources over trusted SSH')
+    remote.add_argument('--hub', required=True)
+    remote.add_argument('--host-id')
+    remote.add_argument('--action', choices=tuple(NOW_PLAYING_ACTIONS))
     args = parser.parse_args(argv)
     state_dir = args.state_dir or state_directory(args.home)
     now = datetime.now(timezone.utc)
@@ -3710,6 +4226,26 @@ def main(argv=None):
             print(json.dumps(refresh_managed_observer(args.home)))
         except (OSError, ValueError) as error:
             parser.error(str(error))
+    elif args.command == 'now-playing-control':
+        status = now_playing_control(args.home, args.action, args.control_id)
+        print(json.dumps({'status': status}))
+        return 0 if status == 'ok' else 1
+    elif args.command == 'now-playing-source':
+        try:
+            status = manage_now_playing(args.home, args.operation, getattr(args, 'allow_controls', False),
+                                        getattr(args, 'at_login', False))
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
+        if status is not None:
+            print(json.dumps(status))
+        return 0
+    elif args.command == 'now-playing':
+        try:
+            code, result = remote_now_playing(args.hub, args.host_id, args.action)
+        except (ValueError, UnicodeError) as error:
+            parser.error(str(error))
+        print(json.dumps(result))
+        return code
     elif args.command == 'goal-status':
         try:
             set_goal_status(state_dir, args.provider, args.session_id, args.status, now, args.title, args.project)
@@ -3741,4 +4277,4 @@ def main(argv=None):
 
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main())

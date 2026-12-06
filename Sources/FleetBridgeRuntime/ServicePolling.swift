@@ -10,6 +10,7 @@ import FleetBridgeMacTransport
     private let interval:TimeInterval
     private let python=LocalPythonDiscovery()
     private var task:Task<Void,Never>?
+    private var controllingMusic: Set<String> = []
     public private(set) var lastPollAt:Date?
     var didIngest: ((FleetBridgeSnapshot, Date) -> Void)?
     public private(set) var problem:String?
@@ -25,6 +26,35 @@ import FleetBridgeMacTransport
         }
     }
     public func stop()async {let current=task;task=nil;current?.cancel();await current?.value}
+    func controlNowPlaying(_ command: FleetMusicCommand) async throws {
+        let key = try FleetMusicRouting.target(for: command, in: engine.state, at: Date())
+        guard controllingMusic.insert(key).inserted else { throw FleetMusicError.busy }
+        defer { controllingMusic.remove(key) }
+
+        let executable: String
+        let arguments: [String]
+        if key == "local" {
+            guard let python = await python.path() else { throw FleetMusicError.unconfirmed }
+            guard try FleetMusicRouting.target(for: command, in: engine.state, at: Date()) == key else { throw FleetMusicError.changed }
+            executable = python
+            arguments = [collector.path, "now-playing-control", command.action.rawValue, command.controlID]
+        } else {
+            guard let machine = engine.state.configuration.machines.first(where: { $0.id.uuidString == key && $0.enabled }),
+                  let remote = RemoteCommand.nowPlayingArguments(destination: machine.destination, collectorPath: machine.collectorPath, command: command) else {
+                throw FleetMusicError.changed
+            }
+            executable = "/usr/bin/ssh"
+            arguments = remote
+        }
+        do {
+            let confirmed = try await Task.detached(priority: .userInitiated) {
+                let data = try CommandRunner.run(executable, arguments: arguments, timeout: 11, maxBytes: 4096)
+                let result = try JSONDecoder().decode([String: String].self, from: data)
+                return result["status"] == "ok"
+            }.value
+            guard confirmed else { throw FleetMusicError.unconfirmed }
+        } catch { throw FleetMusicError.unconfirmed }
+    }
     private func poll()async {
         var feeds=engine.state.feeds
         var requests:[Request]=[]

@@ -43,8 +43,12 @@ class ServiceProcessTests(unittest.TestCase):
         self.mode = self.root / "mode.json"
         self.change_state("working")
         self.collector = self.root / "fixture_collector.py"
-        self.collector.write_text("""import datetime as d,json,pathlib
+        self.collector.write_text("""import datetime as d,json,pathlib,sys
 root=pathlib.Path(__file__).parent
+if sys.argv[1] == 'now-playing-control':
+    (root/'playback-action.json').write_text(json.dumps(sys.argv[2:]))
+    print('{"status":"ok"}')
+    sys.exit(0)
 now=d.datetime.now(d.timezone.utc)
 def iso(value): return value.isoformat(timespec='milliseconds').replace('+00:00','Z')
 mode=json.loads((root/'mode.json').read_text())
@@ -54,6 +58,8 @@ shared={'version':1,'generatedAt':iso(now),
  'music':{'available':True,'updatedAt':iso(now),'status':'Paused','title':'Fixture song','artist':'Fixture artist','album':'Fixture album','isPlaying':False,'position':12,'duration':120},
  'calendar':{'available':True,'updatedAt':iso(now),'status':'Upcoming','calendars':[{'id':'fixture-calendar','title':'Fixture calendar','sourceTitle':'Fixture'}],
  'events':[{'id':'fixture-event','title':'Fixture event','startDate':iso(now+d.timedelta(hours=1)),'endDate':iso(now+d.timedelta(hours=2)),'isAllDay':False,'calendarID':'fixture-calendar','calendarTitle':'Fixture calendar'}]}}
+if (root/'allow-playback').exists():
+    shared['music']['controlID']='2e6e9164-e77c-4dd5-80a6-488d021028bd'
 print(json.dumps({'schemaVersion':1,'host':{'id':'machine','name':'Fixture Mac','platform':'macos'},'generatedAt':iso(now),
  'sessions':[{'id':'fixture','provider':'codex','title':'Fixture task','project':'/fixtures/demo','state':mode['state'],'updatedAt':mode['updatedAt']}],
  'system':{'cpuPercent':42},'sharedSources':shared}))
@@ -125,7 +131,8 @@ print(json.dumps({'schemaVersion':1,'host':{'id':'machine','name':'Fixture Mac',
             with urllib.request.urlopen(request, timeout=3) as response:
                 return response.status, json.load(response)
         except urllib.error.HTTPError as error:
-            return error.code, json.load(error)
+            with error:
+                return error.code, json.load(error)
 
     def feed(self):
         return self.request(self.registry["mobilePort"], "/wokintosh/v1/widgets", self.mobile)
@@ -181,6 +188,32 @@ print(json.dumps({'schemaVersion':1,'host':{'id':'machine','name':'Fixture Mac',
         self.assertEqual(source["system"]["cpuPercent"], 42)
         self.assertEqual(source["sharedSources"]["music"]["title"], "Fixture song")
         self.assertEqual(source["sharedSources"]["calendar"]["events"][0]["title"], "Fixture event")
+
+    def test_desktop_now_playing_cli_and_controls(self):
+        (self.root / "allow-playback").touch()
+        self.start()
+        cli = [str(self.binary), "now-playing", "--data-dir", str(self.profile)]
+        result = subprocess.run(cli, check=True, capture_output=True, text=True, timeout=8)
+        source, = json.loads(result.stdout)
+        self.assertEqual(source["title"], "Fixture song")
+        self.assertEqual(source["state"], "ready")
+        command = {"hostID": source["hostID"], "controlID": source["controlID"], "action": "next"}
+        admin_port, admin_token = self.registry["adminPort"], self.registry["adminToken"]
+        action_file = self.root / "playback-action.json"
+        port, path = self.registry["mobilePort"], "/v1/now-playing"
+        self.assertEqual(self.request(port, path, self.mobile, command)[0], 404)
+        self.assertEqual(self.request(admin_port, path, self.mobile, command)[0], 401)
+        wrong_target = dict(command, controlID=str(uuid.uuid4()))
+        self.assertEqual(self.request(admin_port, path, admin_token, wrong_target)[0], 409)
+        self.assertFalse(action_file.exists())
+        result = subprocess.run(cli + ["--host-id", source["hostID"], "--action", "next"],
+                                check=True, capture_output=True, text=True, timeout=8)
+        self.assertEqual(json.loads(result.stdout), {"status": "ok"})
+        self.assertEqual(json.loads(action_file.read_text()), ["next", source["controlID"]])
+        (self.root / "allow-playback").unlink()
+        self.wait(lambda: "controlID" not in self.request(admin_port, path, admin_token)[1][0],
+                  "source playback opt-out")
+        self.assertEqual(self.request(admin_port, path, admin_token, command)[0], 403)
 
     def test_handoff_retries_after_acknowledgement_without_overwriting_new_state(self):
         self.start()

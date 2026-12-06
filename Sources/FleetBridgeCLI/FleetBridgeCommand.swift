@@ -36,10 +36,12 @@ private final class SignalWaiter:@unchecked Sendable {
     private static func run(_ arguments:[String])async throws {
         guard let command=arguments.first else {throw UsageError()}
         if command=="--version" {print("FleetBridge \(FleetBridgeVersion.current) (protocol \(FleetBridgeVersion.protocolVersion))");return}
-        guard ["serve","status","stop","configure-push"].contains(command) else {throw UsageError()}
+        guard ["serve","status","stop","configure-push","now-playing"].contains(command) else {throw UsageError()}
         var options:[String:String]=[:];var index=1
         let allowed:Set<String>
         switch command {
+        case "now-playing":
+            allowed = ["--data-dir","--host-id","--action"]
         case "configure-push":
             allowed = ["--data-dir","--environment","--team-id","--key-id","--topic","--key-file"]
         case "serve":
@@ -52,8 +54,32 @@ private final class SignalWaiter:@unchecked Sendable {
             guard allowed.contains(key),options[key]==nil,index+1<arguments.count else {throw UsageError()}
             options[key]=arguments[index+1];index+=2
         }
-        guard let path=options["--data-dir"],path.hasPrefix("/") else {throw UsageError()}
+        let defaultDirectory=FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/FleetBridge/data",isDirectory:true)
+        let path=options["--data-dir"] ?? (command=="now-playing" ? defaultDirectory.path : "")
+        guard path.hasPrefix("/") else {throw UsageError()}
         let directory=URL(fileURLWithPath:path,isDirectory:true).standardizedFileURL
+        if command=="now-playing" {
+            guard let registry=try ServiceRegistryFile.load(directory:directory) else {throw FleetBridgeError.unavailable}
+            let client=try FleetBridgeClient(registry:registry)
+            let sources=try await client.nowPlaying()
+            if let actionName=options["--action"] {
+                guard let hostID=options["--host-id"],let action=NowPlayingAction(rawValue:actionName) else {throw UsageError()}
+                guard let source=sources.first(where:{$0.hostID==hostID}) else {throw FleetMusicError.changed}
+                guard let controlID=source.controlID else {
+                    throw source.state == .ready ? FleetMusicError.disabled : FleetMusicError.changed
+                }
+                try await client.controlNowPlaying(FleetMusicCommand(hostID:hostID,controlID:controlID,action:action))
+                print("{\"status\":\"ok\"}")
+            } else {
+                let encoder=JSONEncoder()
+                encoder.dateEncodingStrategy = .iso8601
+                encoder.outputFormatting=[.prettyPrinted,.sortedKeys]
+                let selection=options["--host-id"].map { id in sources.filter { $0.hostID==id } } ?? sources
+                print(String(decoding:try encoder.encode(selection),as:UTF8.self))
+            }
+            return
+        }
         if command=="configure-push" {
             guard let teamID=options["--team-id"],let keyID=options["--key-id"],let topic=options["--topic"],
                   let keyPath=options["--key-file"],keyPath.hasPrefix("/"),let environmentName=options["--environment"],
@@ -119,6 +145,7 @@ private final class SignalWaiter:@unchecked Sendable {
               fleetbridge serve --data-dir ABSOLUTE_PATH --collector ABSOLUTE_PATH
               fleetbridge status|stop --data-dir ABSOLUTE_PATH
               fleetbridge configure-push --data-dir ABSOLUTE_PATH --environment sandbox|production --team-id TEAM --key-id KEY --topic APP_ID --key-file ABSOLUTE_PATH
+              fleetbridge now-playing [--data-dir ABSOLUTE_PATH] [--host-id ID [--action play|pause|next|previous]]
               fleetbridge --version
             """
         }
