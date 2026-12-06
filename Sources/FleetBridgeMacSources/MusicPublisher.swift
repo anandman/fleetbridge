@@ -28,43 +28,78 @@ protocol MusicReading: Sendable {
                  authorized: @Sendable () -> MusicResponseStatus?) async -> MusicResponseStatus
 }
 
-actor MusicPublisher {
+// Keep the final settings check and publication on the same actor as settings edits.
+@MainActor
+final class MusicPublisher {
+    typealias ArtworkLookup = @Sendable (MusicArtworkTrack) async -> Data?
+
+    private struct CatalogCover {
+        let identity: MusicTrackIdentity
+        let requestID: UUID
+        let retryAt: Date
+        var data: Data?
+    }
+
     private struct Capability: Equatable {
         let identity: MusicTrackIdentity
         let revision: String
         let id: String
     }
 
-    private let files: MusicFiles
+    private let files: SourceFiles
     private let source: any MusicReading
     private var mailbox: MusicMailbox
     private var capability: Capability?
+    private let artworkLookup: ArtworkLookup
+    private var catalogCover: CatalogCover?
+    private var catalogTask: Task<Void, Never>?
+    private var nextCatalogLookup = Date.distantPast
 
-    init(files: MusicFiles, source: any MusicReading) {
+    init(files: SourceFiles, source: any MusicReading, artworkLookup: @escaping ArtworkLookup) {
         self.files = files
         self.source = source
         self.mailbox = MusicMailbox(files: files)
+        self.artworkLookup = artworkLookup
+    }
+
+    convenience init(files: SourceFiles, source: any MusicReading) {
+        let http = MusicArtworkHTTPClient()
+        self.init(files: files, source: source, artworkLookup: { track in
+            let lookup = MusicArtworkLookup { url, limit in try await http.fetch(url, maxBytes: limit) }
+            guard let data = try? await lookup.artwork(for: track) else { return nil }
+            return AppleMusicSource.thumbnail(data)
+        })
     }
 
     @discardableResult func refresh(startup: MusicStartup) async -> String {
         guard let settings = try? files.settingsSnapshot(), settings.settings.enabled else {
             capability = nil
-            files.remove("music.json")
-            return "Apple Music sharing is off"
+            discardCatalogArtwork()
+            files.clearMusicPublications()
+            return "Apple Music is disconnected"
         }
         let read = await source.read()
+        guard !Task.isCancelled else { return "Apple Music refresh canceled" }
         guard let latest = try? files.settingsSnapshot(), latest.settings.enabled, latest.revision == settings.revision else {
             capability = nil
-            files.remove("music.json")
-            return "Apple Music sharing settings changed"
+            discardCatalogArtwork()
+            files.clearMusicPublications()
+            return "Apple Music settings changed"
         }
 
         let now = Date()
         var music: SharedMusic
         switch read {
         case let .ready(info, identity, artwork):
-            music = SharedMusic(info: info, available: true, at: now, artwork: artwork)
-            if let identity, latest.settings.allowControls {
+            let image: Data?
+            if artwork == nil, let identity, latest.settings.lookupArtwork == true {
+                image = catalogArtwork(for: identity, at: now)
+            } else {
+                discardCatalogArtwork()
+                image = artwork
+            }
+            music = SharedMusic(info: info, available: true, at: now, artwork: image)
+            if let identity {
                 if capability?.identity != identity || capability?.revision != latest.revision {
                     capability = .init(identity: identity, revision: latest.revision, id: UUID().uuidString.lowercased())
                 }
@@ -73,20 +108,68 @@ actor MusicPublisher {
             }
         case let .unavailable(status):
             capability = nil
+            discardCatalogArtwork()
             music = SharedMusic(info: NowPlayingInfo(updatedAt: now, status: status), available: false, at: now)
         }
+        if !latest.settings.shareMusic { files.remove("music.json") }
+
         music.controlID = capability?.id
-        let snapshot = SharedSourcesSnapshot(generatedAt: now, music: music, musicStartup: startup)
+        let localSaved = publish(music, named: "music-local.json", at: now, startup: startup)
+        var sharedSaved = true
+        if latest.settings.shareMusic {
+            if !latest.settings.allowControls { music.controlID = nil }
+            sharedSaved = publish(music, named: "music.json", at: now, startup: startup)
+        }
+        if !localSaved && (!latest.settings.shareMusic || !sharedSaved) { capability = nil }
+        return localSaved && sharedSaved ? music.status : "Unable to publish Apple Music for FleetBridge"
+    }
+
+    private func publish(_ music: SharedMusic, named name: String, at now: Date, startup: MusicStartup) -> Bool {
         do {
             let encoder = JSONEncoder()
             encoder.dateEncodingStrategy = .iso8601
-            try files.write(encoder.encode(snapshot), named: "music.json", limit: 256 * 1024)
+            let snapshot = SharedSourcesSnapshot(generatedAt: now, music: music, musicStartup: startup)
+            try files.write(encoder.encode(snapshot), named: name, limit: 256 * 1024)
+            return true
         } catch {
-            capability = nil
-            files.remove("music.json")
-            return "Unable to publish Apple Music to the collector"
+            files.remove(name)
+            return false
         }
-        return music.status
+    }
+
+    func discardCatalogArtwork() {
+        catalogTask?.cancel()
+        catalogTask = nil
+        catalogCover = nil
+    }
+
+    private func catalogArtwork(for identity: MusicTrackIdentity, at now: Date) -> Data? {
+        if let cover = catalogCover {
+            if cover.identity != identity {
+                discardCatalogArtwork()
+            } else if cover.data != nil || now < cover.retryAt {
+                return cover.data
+            }
+        }
+        let track = MusicArtworkTrack(title: identity.title, artist: identity.artist,
+                                      album: identity.album, duration: identity.duration)
+        guard catalogTask == nil, now >= nextCatalogLookup, MusicArtworkCatalog.searchURL(for: track) != nil else {
+            return nil
+        }
+        nextCatalogLookup = now.addingTimeInterval(3)
+        let requestID = UUID()
+        catalogCover = CatalogCover(identity: identity, requestID: requestID, retryAt: now.addingTimeInterval(60))
+        catalogTask = Task.detached(priority: .utility) { [weak self, artworkLookup] in
+            let data = await artworkLookup(track)
+            if !Task.isCancelled { await self?.finishCatalogArtwork(data, requestID: requestID) }
+        }
+        return nil
+    }
+
+    private func finishCatalogArtwork(_ data: Data?, requestID: UUID) {
+        guard catalogCover?.requestID == requestID else { return }
+        catalogCover?.data = data
+        catalogTask = nil
     }
 
     func drainRequests() async {
@@ -98,7 +181,7 @@ actor MusicPublisher {
 
     private func resolve(_ claim: ClaimedMusicRequest) async -> MusicResponseStatus {
         guard let request = claim.request else { return .denied }
-        guard let settings = try? files.settingsSnapshot(), settings.settings.enabled, settings.settings.allowControls else {
+        guard let settings = try? files.settingsSnapshot(), settings.settings.permits(request) else {
             return .denied
         }
         guard let capability, capability.id == request.target, capability.revision == settings.revision else {
@@ -106,8 +189,8 @@ actor MusicPublisher {
         }
         return await source.perform(request.action, for: capability.identity) { [files] in
             // Re-read on the execution side of the last await, after Music is checked.
-            guard let latest = try? files.settingsSnapshot(), latest.settings.enabled,
-                  latest.settings.allowControls, latest.revision == settings.revision,
+            guard let latest = try? files.settingsSnapshot(), latest.settings.permits(request),
+                  latest.revision == settings.revision,
                   request.isValid(id: claim.id, now: Date()) else { return .denied }
             return nil
         }

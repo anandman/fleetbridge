@@ -21,6 +21,8 @@
     <key>LSUIElement</key>
     <true/>
     <key>NSAppleEventsUsageDescription</key>
-    <string>FleetBridge Sources reads Now Playing from Apple Music on this Mac and changes playback only if you enable remote playback control.</string>
+    <string>FleetBridge Sources reads Now Playing and handles playback on this Mac. Remote playback requires your permission.</string>
+    <key>NSCalendarsFullAccessUsageDescription</key>
+    <string>FleetBridge Sources reads upcoming Calendar events for your local dashboard and shares only the calendars you select.</string>
 </dict>
 </plist>

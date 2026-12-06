@@ -30,7 +30,7 @@ from datetime import datetime, timezone, timedelta
 from contextlib import contextmanager
 from urllib.parse import urlsplit, parse_qsl, quote, unquote
 
-COLLECTOR_VERSION = '2.1.8'
+COLLECTOR_VERSION = '2.1.9'
 MAX_COLLECTOR_BYTES = 1024 * 1024
 
 MAX_LOG_BYTES = 2 * 1024 * 1024
@@ -2803,7 +2803,7 @@ def shared_music(value, generated_at, now, allow_controls=False):
     return result
 
 
-def shared_calendar(value, now):
+def shared_calendar(value, now, allowed_ids=None, calendar_limit=128, event_limit=256):
     result = shared_source_base(value)
     if result is None:
         return None
@@ -2813,9 +2813,10 @@ def shared_calendar(value, now):
         return None
     calendars = []
     for item in value['calendars']:
-        if isinstance(item, dict) and all(shared_source_text(item.get(field)) for field in ('id', 'title', 'sourceTitle')):
+        if (isinstance(item, dict) and all(shared_source_text(item.get(field)) for field in ('id', 'title', 'sourceTitle'))
+                and (allowed_ids is None or item['id'] in allowed_ids)):
             calendars.append({field: item[field] for field in ('id', 'title', 'sourceTitle')})
-            if len(calendars) == 128:
+            if len(calendars) == calendar_limit:
                 break
     selected = {item['id'] for item in calendars}
     events = []
@@ -2830,7 +2831,7 @@ def shared_calendar(value, now):
         events.append({field: item[field] for field in ('id', 'title', 'startDate', 'endDate',
                                                        'isAllDay', 'calendarID', 'calendarTitle')})
     events.sort(key=lambda item: shared_source_date(item['startDate']))
-    result.update(calendars=calendars, events=events[:256])
+    result.update(calendars=calendars, events=events[:event_limit])
     return result
 
 
@@ -2887,12 +2888,15 @@ def open_music_sources(home, create=False):
 def read_music_settings(directory):
     value = private_source_json('music-settings.json', 4096, directory)
     if value and type(value.get('enabled')) is bool and type(value.get('allowControls')) is bool:
-        return {'enabled': value['enabled'], 'allowControls': value['enabled'] and value['allowControls']}
-    return {'enabled': False, 'allowControls': False}
+        shared = value.get('shareMusic', True) is True and value['enabled']
+        return {'enabled': value['enabled'], 'shareMusic': shared, 'allowControls': shared and value['allowControls']}
+    return {'enabled': False, 'shareMusic': False, 'allowControls': False}
 
 
-def read_current_music(directory, now, allow_controls):
-    value = private_source_json('music.json', MAX_SHARED_SOURCES_BYTES, directory)
+def read_current_music(directory, now, allow_controls, local_sources=False):
+    value = private_source_json('music-local.json', MAX_SHARED_SOURCES_BYTES, directory) if local_sources else None
+    if value is None:
+        value = private_source_json('music.json', MAX_SHARED_SOURCES_BYTES, directory)
     if not source_version_one(value) or (generated_at := shared_source_date(value.get('generatedAt'))) is None:
         return None
     music = shared_music(value.get('music'), generated_at, now, allow_controls)
@@ -2904,42 +2908,91 @@ def read_current_music(directory, now, allow_controls):
     return result
 
 
-def read_shared_sources(home, now):
-    """Merge separately authorized music and legacy calendar without refreshing calendar dates."""
+def read_managed_calendar(directory, now, local_sources):
+    settings = private_source_json('calendar-settings.json', 128 * 1024, directory)
+    if not settings or settings.get('enabled') is not True:
+        return None
+    if not local_sources and settings.get('shareCalendar') is not True:
+        return None
+    if local_sources:
+        publication = private_source_json('calendar-local.json', 8 * 1024 * 1024, directory)
+        selected, calendar_limit, event_limit = None, 512, 8192
+    else:
+        publication = private_source_json('calendar.json', MAX_SHARED_SOURCES_BYTES, directory)
+        identifiers = settings.get('calendarIDs')
+        selected = {item for item in identifiers[:128] if shared_source_text(item)} if isinstance(identifiers, list) else set()
+        calendar_limit, event_limit = 128, 256
+    if source_version_one(publication) and shared_source_date(publication.get('generatedAt')) is not None:
+        calendar = shared_calendar(publication.get('calendar'), now, selected, calendar_limit, event_limit)
+        if calendar is not None:
+            result = {'generatedAt': publication['generatedAt'], 'calendar': calendar}
+            if publication.get('calendarStartup') in NOW_PLAYING_STARTUPS:
+                result['calendarStartup'] = publication['calendarStartup']
+            if selected is not None and calendar['available']:
+                if not calendar['calendars']:
+                    calendar['status'] = 'No calendars selected for sharing'
+                else:
+                    calendar['status'] = 'Upcoming · next 7 days' if calendar['events'] else 'No events in the next 7 days'
+            return result
+    updated = stamp(now)
+    return {'generatedAt': updated, 'calendar': {'available': False, 'updatedAt': updated,
+             'status': 'Calendar helper is not reporting', 'calendars': [], 'events': []}}
+
+
+def read_shared_sources(home, now, local_sources=False):
+    """Combine independently owned sources without granting remote access to local-only readings."""
     legacy = private_source_json(home / 'Library/Application Support/Wokintosh/shared-sources.json',
                                  MAX_SHARED_SOURCES_BYTES)
-    result = None
-    if source_version_one(legacy) and (generated_at := shared_source_date(legacy.get('generatedAt'))) is not None:
-        result = {'version': 1, 'generatedAt': legacy['generatedAt']}
-        for key, value in (('music', shared_music(legacy.get('music'), generated_at, now)),
-                           ('calendar', shared_calendar(legacy.get('calendar'), now))):
-            if value is not None:
-                result[key] = value
-    try:
-        with open_music_sources(home) as directory:
-            # An explicit settings file claims music even if it is disabled or invalid.
-            os.stat('music-settings.json', dir_fd=directory, follow_symlinks=False)
-            settings = read_music_settings(directory)
-            if settings['enabled']:
-                current = read_current_music(directory, now, settings['allowControls'])
-                if not current or 'music' not in current:
-                    updated = stamp(now)
-                    current = {'version': 1, 'generatedAt': updated, 'music': {
-                        'available': False, 'updatedAt': updated, 'status': 'Now Playing helper is not reporting',
-                        'title': '', 'artist': '', 'album': '', 'isPlaying': False, 'position': 0, 'duration': 0,
-                    }}
-                if result is not None and 'calendar' in result:
-                    current['calendar'] = result['calendar']
-                    current['calendarGeneratedAt'] = result['generatedAt']
-                return current
-    except OSError:
-        if not os.path.lexists(now_playing_directory(home) / 'music-settings.json'):
-            return result
-    if result is not None:
-        had_music = result.pop('music', None)
-        if had_music is not None and 'calendar' not in result:
-            return None
-    return result
+    legacy_date = shared_source_date(legacy.get('generatedAt')) if source_version_one(legacy) else None
+    music = calendar = None
+    if legacy_date is not None:
+        published_music = shared_music(legacy.get('music'), legacy_date, now)
+        if published_music is not None:
+            music = {'generatedAt': legacy['generatedAt'], 'music': published_music}
+            if local_sources:
+                music['musicSharing'] = 'readOnly'
+        published_calendar = shared_calendar(legacy.get('calendar'), now)
+        if published_calendar is not None:
+            calendar = {'generatedAt': legacy['generatedAt'], 'calendar': published_calendar}
+
+    directory = now_playing_directory(home)
+    managed_music = os.path.lexists(directory / 'music-settings.json')
+    managed_calendar = os.path.lexists(directory / 'calendar-settings.json')
+    if managed_music:
+        music = None
+    if managed_calendar:
+        calendar = None
+    if managed_music or managed_calendar:
+        try:
+            with open_music_sources(home) as descriptor:
+                if managed_music:
+                    settings = read_music_settings(descriptor)
+                    if settings['enabled'] and (local_sources or settings['shareMusic']):
+                        music = read_current_music(descriptor, now, local_sources or settings['allowControls'], local_sources)
+                        if not music or 'music' not in music:
+                            updated = stamp(now)
+                            music = {'generatedAt': updated, 'music': {
+                                'available': False, 'updatedAt': updated, 'status': 'Now Playing helper is not reporting',
+                                'title': '', 'artist': '', 'album': '', 'isPlaying': False, 'position': 0, 'duration': 0,
+                            }}
+                        if local_sources:
+                            music['musicSharing'] = ('controls' if settings['allowControls'] else
+                                                     'readOnly' if settings['shareMusic'] else 'off')
+                if managed_calendar:
+                    calendar = read_managed_calendar(descriptor, now, local_sources)
+        except OSError:
+            pass
+
+    if music is not None and calendar is not None:
+        result = {**calendar, **music, 'version': 1}
+        if calendar['generatedAt'] != music['generatedAt']:
+            result['calendarGeneratedAt'] = calendar['generatedAt']
+        return result
+    if publication := music or calendar:
+        return {**publication, 'version': 1}
+    if legacy_date is not None and not (managed_music or managed_calendar):
+        return {'version': 1, 'generatedAt': legacy['generatedAt']}
+    return None
 
 
 def remove_source_file(directory, name):
@@ -2949,14 +3002,17 @@ def remove_source_file(directory, name):
         pass
 
 
-def now_playing_control(home, action, target):
+def now_playing_control(home, action, target, local_sources=False):
     if action not in NOW_PLAYING_ACTIONS or not now_playing_uuid(target):
         return 'denied'
     try:
         with open_music_sources(home) as directory:
-            if not read_music_settings(directory)['allowControls']:
+            def control_allowed():
+                settings = read_music_settings(directory)
+                return settings['enabled'] if local_sources else settings['allowControls']
+            if not control_allowed():
                 return 'denied'
-            snapshot = read_current_music(directory, datetime.now(timezone.utc), allow_controls=True)
+            snapshot = read_current_music(directory, datetime.now(timezone.utc), allow_controls=True, local_sources=local_sources)
             if not snapshot or snapshot.get('music', {}).get('controlID') != target:
                 return 'unavailable'
             identity = str(uuid.uuid4())
@@ -2966,9 +3022,10 @@ def now_playing_control(home, action, target):
                 provider_atomic_json(directory, request, {
                     'version': 1, 'id': identity, 'target': target, 'action': action,
                     'expiresAt': time.time() + NOW_PLAYING_CONTROL_TIMEOUT,
+                    **({'local': True} if local_sources else {}),
                 })
                 while (remaining := deadline - time.monotonic()) > 0:
-                    if not read_music_settings(directory)['allowControls']:
+                    if not control_allowed():
                         return 'denied'
                     value = private_source_json(response, 4096, directory)
                     if source_version_one(value) and value.get('id') == identity and value.get('status') in NOW_PLAYING_RESPONSES:
@@ -3475,7 +3532,7 @@ def merge_helper_background(sessions, now):
         visit(key, set())
 
 
-def make_snapshot(home, state_dir, now, host_name=None, diagnostics=False, rex_lookup=None):
+def make_snapshot(home, state_dir, now, host_name=None, diagnostics=False, rex_lookup=None, local_sources=False):
     state_dir.mkdir(parents=True, exist_ok=True)
     title_index = {}
     for item in records(home / '.codex/session_index.jsonl'):
@@ -3687,7 +3744,7 @@ def make_snapshot(home, state_dir, now, host_name=None, diagnostics=False, rex_l
                 'collector': collector_metadata(home)}
     if continued_claude:
         snapshot['continuedClaudeSessions'] = continued_claude
-    shared_sources = read_shared_sources(home, now)
+    shared_sources = read_shared_sources(home, now, local_sources=local_sources)
     if shared_sources is not None:
         snapshot['sharedSources'] = shared_sources
     if diagnostics:
@@ -4177,6 +4234,7 @@ def main(argv=None):
     snapshot = sub.add_parser('snapshot', help='Print protocol-v1 JSON snapshot')
     snapshot.add_argument('--json', action='store_true', help='Compatibility; JSON is always emitted')
     snapshot.add_argument('--host-name')
+    snapshot.add_argument('--local-sources', action='store_true', help=argparse.SUPPRESS)
     snapshot.add_argument('--diagnostics', action='store_true', help='Include local session status provenance')
     rex_target = sub.add_parser('rex-target', help='Look up one verified live pane for local navigation')
     rex_target.add_argument('--provider', choices=tuple(REX_APPS.values()), required=True)
@@ -4200,6 +4258,7 @@ def main(argv=None):
     control = sub.add_parser('now-playing-control', help='Request an opted-in action on this host’s current player')
     control.add_argument('action')
     control.add_argument('control_id')
+    control.add_argument('--local-sources', action='store_true', help=argparse.SUPPRESS)
     source = sub.add_parser('now-playing-source', help='Manage this Linux user’s MPRIS sharing')
     source_commands = source.add_subparsers(dest='operation', required=True)
     enable = source_commands.add_parser('enable', help='Enable Now Playing with the systemd user service')
@@ -4217,7 +4276,7 @@ def main(argv=None):
     state_dir = args.state_dir or state_directory(args.home)
     now = datetime.now(timezone.utc)
     if args.command == 'snapshot':
-        print(json.dumps(make_snapshot(args.home, state_dir, now, args.host_name, diagnostics=args.diagnostics), separators=(',', ':')))
+        print(json.dumps(make_snapshot(args.home, state_dir, now, args.host_name, diagnostics=args.diagnostics, local_sources=args.local_sources), separators=(',', ':')))
     elif args.command == 'rex-target':
         identity = canonical_thread_id(args.session_id)
         print(json.dumps(make_snapshot(args.home, state_dir, now, rex_lookup=(args.provider, identity)) if identity else None))
@@ -4227,7 +4286,7 @@ def main(argv=None):
         except (OSError, ValueError) as error:
             parser.error(str(error))
     elif args.command == 'now-playing-control':
-        status = now_playing_control(args.home, args.action, args.control_id)
+        status = now_playing_control(args.home, args.action, args.control_id, local_sources=args.local_sources)
         print(json.dumps({'status': status}))
         return 0 if status == 'ok' else 1
     elif args.command == 'now-playing-source':

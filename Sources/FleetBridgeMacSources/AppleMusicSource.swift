@@ -9,7 +9,7 @@ private enum MusicAccess: Error {
 
     var message: String {
         switch self {
-        case .notRunning: return "Open Apple Music to share Now Playing"
+        case .notRunning: return "Open Apple Music to show Now Playing"
         case .needsConsent: return "Connect Apple Music in FleetBridge Sources to allow access"
         case .denied: return "Allow FleetBridge Sources to control Music in System Settings → Privacy & Security → Automation"
         case .event: return "Apple Music is unavailable"

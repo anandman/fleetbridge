@@ -43,6 +43,7 @@ final class MusicMailboxTests: XCTestCase {
         }
     }
 
+    @MainActor
     func testRevocationWhileCheckingMusicPreventsPlayback() async throws {
         let files = try makeFiles()
         try files.save(.init(enabled: true, allowControls: true))
@@ -58,8 +59,10 @@ final class MusicMailboxTests: XCTestCase {
         XCTAssertTrue(actions.isEmpty)
         await engine.refresh(startup: .manual)
         XCTAssertNil(try publishedMusic(in: files)["controlID"])
+        XCTAssertNotEqual(try publishedMusic(in: files, name: "music-local.json")["controlID"] as? String, controlID)
     }
 
+    @MainActor
     func testExecutesFreshRequestForThePublishedCapability() async throws {
         let files = try makeFiles()
         try files.save(.init(enabled: true, allowControls: true))
@@ -74,6 +77,7 @@ final class MusicMailboxTests: XCTestCase {
         XCTAssertEqual(actions, [.pause])
     }
 
+    @MainActor
     func testRevokingThenReenablingControlsInvalidatesAnInFlightRequest() async throws {
         let files = try makeFiles()
         try files.save(.init(enabled: true, allowControls: true))
@@ -108,6 +112,7 @@ final class MusicMailboxTests: XCTestCase {
         XCTAssertEqual(try readResponse(in: files)["status"] as? String, "denied")
     }
 
+    @MainActor
     func testDeniedAndOutdatedTargetNeverReachPlayback() async throws {
         let files = try makeFiles()
         try files.save(.init(enabled: true, allowControls: true))
@@ -121,6 +126,7 @@ final class MusicMailboxTests: XCTestCase {
         XCTAssertTrue(actions.isEmpty)
     }
 
+    @MainActor
     func testPublishesTrackAndLoginStateWithoutControlConsent() async throws {
         let files = try makeFiles()
         try files.save(.init(enabled: true, allowControls: false))
@@ -133,35 +139,113 @@ final class MusicMailboxTests: XCTestCase {
         let music = try XCTUnwrap(publication["music"] as? [String: Any])
         XCTAssertEqual(music["title"] as? String, "Playing now")
         XCTAssertNil(music["controlID"])
+        XCTAssertNotNil(try publishedMusic(in: files, name: "music-local.json")["controlID"])
         try files.save(.init(enabled: false, allowControls: false))
+        XCTAssertNil(try files.read("music.json", limit: 256 * 1024))
+        XCTAssertNil(try files.read("music-local.json", limit: 256 * 1024))
         await engine.refresh(startup: .manual)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: files.directory.appendingPathComponent("music.json").path))
+        XCTAssertNil(try files.read("music.json", limit: 256 * 1024))
+        XCTAssertNil(try files.read("music-local.json", limit: 256 * 1024))
     }
 
-    private func makeFiles() throws -> MusicFiles {
+    func testMusicSharingDefaultsOnForLegacySettingsAndRejectsWrongFlagType() throws {
+        let files = try makeFiles()
+        try files.write(Data(#"{"enabled":true,"allowControls":false}"#.utf8),
+                        named: "music-settings.json", limit: 1024)
+        XCTAssertTrue(try XCTUnwrap(files.settings()).shareMusic)
+        try files.write(Data(#"{"enabled":true,"allowControls":false,"shareMusic":null}"#.utf8),
+                        named: "music-settings.json", limit: 1024)
+        XCTAssertThrowsError(try files.settings())
+    }
+
+    func testFirstConnectionImportsMusicSharingOnlyWhenLegacyConsentExists() throws {
+        let legacy = try makeFiles()
+        XCTAssertFalse(MusicSettings.connecting(previous: nil, legacyFiles: legacy).shareMusic)
+        try legacy.write(Data(#"{"shareMusic":true,"shareCalendar":false,"calendarIDs":[]}"#.utf8),
+                         named: "sharing-settings.json", limit: 1024)
+        XCTAssertTrue(MusicSettings.connecting(previous: nil, legacyFiles: legacy).shareMusic)
+        let previous = MusicSettings(enabled: true, allowControls: false, shareMusic: false)
+        XCTAssertEqual(MusicSettings.connecting(previous: previous, legacyFiles: legacy), previous)
+    }
+
+    @MainActor
+    func testOnlyLocalPlaybackWorksWhenMusicSharingIsOff() async throws {
+        let files = try makeFiles()
+        try files.save(.init(enabled: true, allowControls: true, shareMusic: true))
+        let source = RecordingMusic()
+        let engine = MusicPublisher(files: files, source: source)
+        await engine.refresh(startup: .manual)
+        XCTAssertNotNil(try publishedMusic(in: files)["controlID"])
+        try files.save(.init(enabled: true, allowControls: true, shareMusic: false))
+        XCTAssertNil(try files.read("music.json", limit: 256 * 1024))
+        await engine.refresh(startup: .manual)
+        XCTAssertNil(try files.read("music.json", limit: 256 * 1024))
+        let controlID = try XCTUnwrap(publishedMusic(in: files, name: "music-local.json")["controlID"] as? String)
+        try request(in: files, target: controlID, expiry: Date().addingTimeInterval(4).timeIntervalSince1970)
+        await engine.drainRequests()
+        XCTAssertEqual(try readResponse(in: files)["status"] as? String, "denied")
+
+        let localID = "3f17a30c-be31-4521-9996-3884c3acf672"
+        try request(in: files, id: localID, target: controlID,
+                    expiry: Date().addingTimeInterval(4).timeIntervalSince1970, local: true)
+        await engine.drainRequests()
+        XCTAssertEqual(try readJSON(localID + ".response", in: files)["status"] as? String, "ok")
+        let actions = await source.actions
+        XCTAssertEqual(actions, [.pause])
+    }
+
+    @MainActor
+    func testCatalogArtworkRequiresConsentAndDoesNotDelayNowPlaying() async throws {
+        let files = try makeFiles()
+        try files.save(.init(enabled: true, allowControls: false, lookupArtwork: true))
+        let requested = expectation(description: "catalog artwork requested")
+        let engine = MusicPublisher(files: files, source: RecordingMusic(), artworkLookup: { _ in
+            requested.fulfill()
+            return Data([1, 2, 3])
+        })
+
+        await engine.refresh(startup: .manual)
+        XCTAssertNil(try publishedMusic(in: files)["artworkBase64"])
+        await fulfillment(of: [requested], timeout: 1)
+        for _ in 0..<20 {
+            await engine.refresh(startup: .manual)
+            if try publishedMusic(in: files)["artworkBase64"] != nil { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertEqual(try publishedMusic(in: files)["artworkBase64"] as? String, "AQID")
+
+        try files.save(.init(enabled: true, allowControls: false, lookupArtwork: false))
+        await engine.refresh(startup: .manual)
+        XCTAssertNil(try publishedMusic(in: files)["artworkBase64"])
+    }
+
+    private func makeFiles() throws -> SourceFiles {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
-        return MusicFiles(directory: directory)
+        return SourceFiles(directory: directory)
     }
 
-    private func request(in files: MusicFiles, target: String? = nil, expiry: Double? = nil) throws {
-        let object: [String: Any] = [
+    private func request(in files: SourceFiles, id: String? = nil, target: String? = nil,
+                         expiry: Double? = nil, local: Bool? = nil) throws {
+        let id = id ?? self.id
+        var object: [String: Any] = [
             "version": 1, "id": id, "target": target ?? self.target,
             "action": "pause", "expiresAt": expiry ?? now.timeIntervalSince1970 + 4
         ]
+        if let local { object["local"] = local }
         try files.write(JSONSerialization.data(withJSONObject: object), named: id + ".request", limit: 2048)
     }
 
-    private func readJSON(_ file: String, in files: MusicFiles) throws -> [String: Any] {
+    private func readJSON(_ file: String, in files: SourceFiles) throws -> [String: Any] {
         let data = try Data(contentsOf: files.directory.appendingPathComponent(file))
         return try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
     }
 
-    private func publishedMusic(in files: MusicFiles) throws -> [String: Any] {
-        try XCTUnwrap(readJSON("music.json", in: files)["music"] as? [String: Any])
+    private func publishedMusic(in files: SourceFiles, name: String = "music.json") throws -> [String: Any] {
+        try XCTUnwrap(readJSON(name, in: files)["music"] as? [String: Any])
     }
 
-    private func readResponse(in files: MusicFiles) throws -> [String: Any] {
+    private func readResponse(in files: SourceFiles) throws -> [String: Any] {
         try readJSON(id + ".response", in: files)
     }
 }
@@ -173,7 +257,7 @@ private actor RecordingMusic: MusicReading {
     func beforeAction(_ block: @escaping @Sendable () -> Void) { beforeAction = block }
 
     func read() -> MusicReadingResult {
-        let info = NowPlayingInfo(title: "Playing now", isPlaying: true, duration: 80, status: "Playing")
+        let info = NowPlayingInfo(title: "Playing now", artist: "Test artist", album: "Test album", isPlaying: true, duration: 80, status: "Playing")
         return .ready(info, identity: .init(persistentID: "test", info: info), artwork: nil)
     }
 

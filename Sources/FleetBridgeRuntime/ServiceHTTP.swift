@@ -69,6 +69,7 @@ public enum ServiceInterface:Sendable {case mobile,admin}
     public var onRotateKey:(()throws->Void)?
     var onNotificationRegistration: ((AgentNotificationRegistration, Date) throws -> AgentNotificationReceipt)?
     public var onMigration:((ServiceMigrationRequest)throws->Void)?
+    var weatherService: WeatherService?
     public init(engine:AgentStateEngine,interface:ServiceInterface,token:String) {self.engine=engine;self.interface=interface;self.token=token}
     public func respond(to request:ServiceHTTPRequest,at now:Date=Date())->ServiceHTTPResult {
         guard authorized(request) else {return reply(401,"Unauthorized")}
@@ -101,8 +102,22 @@ public enum ServiceInterface:Sendable {case mobile,admin}
                     return reply(200,"OK",try engine.feed(at:now).encoded())
                 }
             case .admin:
-                if ["GET","HEAD"].contains(request.method),request.path=="/v1/now-playing" {
-                    return reply(200,"OK",try JSONEncoder().encode(FleetMusicRouting.listing(in:engine.state,at:now)))
+                if ["GET", "HEAD"].contains(request.method), request.path == "/v1/weather" {
+                    guard let weatherService else { throw FleetBridgeError.unavailable }
+                    return reply(200, "OK", try JSONEncoder().encode(weatherService.readings()))
+                }
+                if request.method == "POST", request.path == "/v1/weather" {
+                    guard request.body.count <= WeatherService.maximumConfigurationBytes else {
+                        return reply(413, "Request Too Large")
+                    }
+                    let locations = try JSONDecoder().decode([FleetWeatherLocation].self, from: request.body)
+                    guard let weatherService else { throw FleetBridgeError.unavailable }
+                    try weatherService.configure(locations)
+                    return reply(200, "OK", Data("{\"status\":\"ok\"}".utf8))
+                }
+                if ["GET","HEAD"].contains(request.method),["/v1/now-playing","/v1/shared-now-playing"].contains(request.path) {
+                    let sharedOnly=request.path=="/v1/shared-now-playing"
+                    return reply(200,"OK",try JSONEncoder().encode(FleetMusicRouting.listing(in:engine.state,at:now,sharedOnly:sharedOnly)))
                 }
                 if ["GET","HEAD"].contains(request.method),request.path=="/v1/status" {
                     let status=statusProvider?() ?? ServiceStatus(instanceID:engine.snapshot.epoch,processID:ProcessInfo.processInfo.processIdentifier,startedAt:startedAt,lastPollAt:engine.state.feeds.values.compactMap(\.refreshedAt).max(),sourceCount:engine.state.feeds.count,publishingEnabled:engine.state.configuration.publishing.enabled)
@@ -153,10 +168,30 @@ public enum ServiceInterface:Sendable {case mobile,admin}
         } catch is DecodingError {return reply(400,"Bad Request")}
         catch {return reply(503,request.method=="POST" ? "Action Unconfirmed" : "Unavailable")}
     }
+    func respondToWeatherSearch(_ request: ServiceHTTPRequest) async -> ServiceHTTPResult {
+        guard authorized(request) else { return reply(401, "Unauthorized") }
+        guard interface == .admin, request.method == "POST", request.path == "/v1/weather/search" else {
+            return reply(404, "Not Found")
+        }
+        guard request.body.count <= 8 * 1024 else { return reply(413, "Request Too Large") }
+        guard let search = try? JSONDecoder().decode(FleetWeatherSearch.self, from: request.body) else {
+            return reply(400, "Bad Request")
+        }
+        guard let weatherService else { return reply(503, "Unavailable") }
+        do {
+            let matches = try await weatherService.search(search.query)
+            return reply(200, "OK", try JSONEncoder().encode(matches))
+        } catch FleetBridgeError.invalid {
+            return reply(400, "Bad Request")
+        } catch {
+            return reply(503, "Location Search Unavailable")
+        }
+    }
+
     func respondToNowPlayingControl(_ request:ServiceHTTPRequest,
                                     perform:(FleetMusicCommand)async throws->Void)async->ServiceHTTPResult {
         guard authorized(request) else {return reply(401,"Unauthorized")}
-        guard interface == .admin,request.method=="POST",request.path=="/v1/now-playing" else {return reply(404,"Not Found")}
+        guard interface == .admin,request.method=="POST",["/v1/now-playing","/v1/shared-now-playing"].contains(request.path) else {return reply(404,"Not Found")}
         guard request.body.count<=4096 else {return reply(413,"Request Too Large")}
         guard let command=try? JSONDecoder().decode(FleetMusicCommand.self,from:request.body),command.isValid else {
             return reply(400,"Bad Request")

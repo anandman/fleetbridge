@@ -77,6 +77,19 @@ import FleetBridgeCore
         XCTAssertEqual(local.respond(to:request).status,409)
         XCTAssertEqual(engine.state.configuration.machines.map(\.destination),["fixture-host"])
     }
+    func testWeatherIsAvailableOnlyOnTheAuthenticatedAdminInterface() throws {
+        let local = ServiceRouter(engine: engine(), interface: .admin, token: admin)
+        let phone = ServiceRouter(engine: engine(), interface: .mobile, token: mobile)
+        XCTAssertEqual(local.respond(to: try parse(packet("GET", "/v1/weather", token: mobile))).status, 401)
+        XCTAssertEqual(phone.respond(to: try parse(packet("GET", "/v1/weather", token: mobile))).status, 404)
+        XCTAssertEqual(phone.respond(to: try parse(packet("POST", "/v1/weather", token: mobile, body: Data("[]".utf8)))).status, 404)
+        XCTAssertEqual(local.respond(to: try parse(packet("GET", "/v1/weather", token: admin))).status, 503)
+    }
+    func testWeatherConfigurationRejectsAnInvalidPayload() throws {
+        let local = ServiceRouter(engine: engine(), interface: .admin, token: admin)
+        let request = try parse(packet("POST", "/v1/weather", token: admin, body: Data("{}".utf8)))
+        XCTAssertEqual(local.respond(to: request).status, 400)
+    }
     func testStatusOutputContainsNoCredentials()throws {
         let local=ServiceRouter(engine:engine(),interface:.admin,token:admin)
         let reply=local.respond(to:try parse(packet("GET","/v1/status",token:admin)))

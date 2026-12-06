@@ -69,7 +69,7 @@ public struct SharedCalendar:Codable,Equatable,Sendable {
         } : []
     }
     public var isValid:Bool {
-        status.count<=512 && updatedAt.timeIntervalSince1970.isFinite && calendars.count<=128 && events.count<=256 &&
+        status.count<=512 && updatedAt.timeIntervalSince1970.isFinite && calendars.count<=512 && events.count<=8192 &&
         calendars.allSatisfy{[$0.id,$0.title,$0.sourceTitle].allSatisfy{$0.count<=512}} &&
         events.allSatisfy{[$0.id,$0.title,$0.calendarID,$0.calendarTitle].allSatisfy{$0.count<=512} &&
             $0.startDate.timeIntervalSince1970.isFinite && $0.endDate.timeIntervalSince1970.isFinite && $0.endDate>$0.startDate}
@@ -86,9 +86,11 @@ public struct SharedSourcesSnapshot:Codable,Equatable,Sendable {
     public var calendar:SharedCalendar?
     public var calendarGeneratedAt: Date?
     public var musicStartup: MusicStartup?
-    public init(version:Int=1,generatedAt:Date,music:SharedMusic?=nil,calendar:SharedCalendar?=nil,calendarGeneratedAt:Date?=nil,musicStartup:MusicStartup?=nil) {
+    public var musicSharing: MusicSharing?
+    public var calendarStartup: MusicStartup?
+    public init(version:Int=1,generatedAt:Date,music:SharedMusic?=nil,calendar:SharedCalendar?=nil,calendarGeneratedAt:Date?=nil,musicStartup:MusicStartup?=nil,calendarStartup:MusicStartup?=nil,musicSharing:MusicSharing?=nil) {
         self.version=version;self.generatedAt=generatedAt;self.music=music;self.calendar=calendar
-        self.calendarGeneratedAt=calendarGeneratedAt;self.musicStartup=musicStartup
+        self.calendarGeneratedAt=calendarGeneratedAt;self.musicStartup=musicStartup;self.calendarStartup=calendarStartup;self.musicSharing=musicSharing
     }
     public var isValid:Bool {version == 1 && generatedAt.timeIntervalSince1970.isFinite && (music?.isValid ?? true) && (calendar?.isValid ?? true)}
 }
@@ -157,7 +159,7 @@ public enum NativeSourcePresentation {
         let publication=feed?.snapshot?.sharedSources
         let calendar=publication?.calendar
         let status=status(feed:feed,publication:publication,generatedAt:publication?.calendarGeneratedAt ?? publication?.generatedAt,present:calendar != nil,available:calendar?.available ?? false,updatedAt:calendar?.updatedAt,at:now)
-        let info=calendar?.info ?? CalendarInfo(status:"Enable selected calendar sharing in Wokintosh on \(status.name), and update its collector to 1.3 or later.")
+        let info=calendar?.info ?? CalendarInfo(status:"Connect Calendar in FleetBridge Sources on \(status.name), then update its collector in Machines.")
         return CalendarSourcePresentation(info:info,source:status)
     }
     private static func status(feed:FeedStatus?,publication:SharedSourcesSnapshot?,generatedAt:Date?,present:Bool,available:Bool,updatedAt:Date?,at now:Date)->RemoteSourceStatus {

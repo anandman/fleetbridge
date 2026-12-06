@@ -6,14 +6,38 @@ import Foundation
 struct MusicSettings: Codable, Equatable {
     var enabled: Bool
     var allowControls: Bool
+    var shareMusic: Bool
+    var lookupArtwork: Bool?
+
+    init(enabled: Bool, allowControls: Bool, shareMusic: Bool = true, lookupArtwork: Bool? = nil) {
+        self.enabled = enabled
+        self.allowControls = allowControls
+        self.shareMusic = shareMusic
+        self.lookupArtwork = lookupArtwork
+    }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        enabled = try values.decode(Bool.self, forKey: .enabled)
+        allowControls = try values.decode(Bool.self, forKey: .allowControls)
+        shareMusic = values.contains(.shareMusic) ? try values.decode(Bool.self, forKey: .shareMusic) : true
+        lookupArtwork = try values.decodeIfPresent(Bool.self, forKey: .lookupArtwork)
+    }
+
+    static func connecting(previous: Self?, legacyFiles: SourceFiles, legacyArtworkChoice: Bool? = nil) -> Self {
+        var settings = previous ?? .init(enabled: true, allowControls: false,
+                                        shareMusic: legacyFiles.legacySharingOptions()?.shareMusic ?? false)
+        settings.enabled = true
+        settings.lookupArtwork = settings.lookupArtwork ?? legacyArtworkChoice
+        return settings
+    }
+
+    func permits(_ request: MusicRequest) -> Bool {
+        enabled && (request.local == true || (shareMusic && allowControls))
+    }
 }
 
-struct MusicFiles: Sendable {
-    let directory: URL
-
-    static let live = Self(directory: FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent("Library/Application Support/FleetBridge/Sources", isDirectory: true))
-
+extension SourceFiles {
     func settings() throws -> MusicSettings? { try settingsSnapshot()?.settings }
 
     func settingsSnapshot() throws -> (settings: MusicSettings, revision: String)? {
@@ -24,34 +48,14 @@ struct MusicFiles: Sendable {
     func save(_ settings: MusicSettings) throws {
         var settings = settings
         if !settings.enabled { settings.allowControls = false }
+        // Older collectors understand music.json without reading sharing or control consent.
+        clearMusicPublications()
         try write(JSONEncoder().encode(settings), named: "music-settings.json", limit: 1024)
     }
 
-    func write(_ data: Data, named name: String, limit: Int) throws {
-        try ServicePrivateFiles.write(data, to: directory.appendingPathComponent(name), maximumBytes: limit)
-    }
-
-    func read(_ name: String, limit: Int) throws -> (Data, String)? {
-        try ServicePrivateFiles.prepareDirectory(directory)
-        let fd = Darwin.open(directory.appendingPathComponent(name).path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
-        if fd < 0 {
-            if errno == ENOENT { return nil }
-            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-        }
-        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-        defer { try? file.close() }
-        var info = stat()
-        guard fstat(fd, &info) == 0 else { throw POSIXError(.EIO) }
-        try ServicePrivateFiles.check(info)
-        guard info.st_size <= limit else { throw FleetBridgeError.oversized }
-        let data = try file.read(upToCount: limit + 1) ?? Data()
-        guard data.count <= limit else { throw FleetBridgeError.oversized }
-        let revision = "\(info.st_ino):\(info.st_mtimespec.tv_sec):\(info.st_mtimespec.tv_nsec)"
-        return (data, revision)
-    }
-
-    func remove(_ name: String) {
-        _ = unlink(directory.appendingPathComponent(name).path)
+    func clearMusicPublications() {
+        remove("music.json")
+        remove("music-local.json")
     }
 }
 
@@ -64,6 +68,7 @@ struct MusicRequest: Decodable, Sendable {
     let target: String
     let action: MusicAction
     let expiresAt: TimeInterval
+    let local: Bool?
 
     static func isUUID(_ value: String) -> Bool {
         UUID(uuidString: value)?.uuidString.lowercased() == value
@@ -82,10 +87,10 @@ struct ClaimedMusicRequest: Sendable {
 
 /// The helper owns this mailbox under its process lock. The collector only creates requests and consumes responses.
 struct MusicMailbox {
-    let files: MusicFiles
+    let files: SourceFiles
     private var seen: [String: Date] = [:]
 
-    init(files: MusicFiles) { self.files = files }
+    init(files: SourceFiles) { self.files = files }
 
     mutating func claim(now: Date = Date()) -> [ClaimedMusicRequest] {
         guard (try? ServicePrivateFiles.prepareDirectory(files.directory)) != nil,

@@ -26,8 +26,8 @@ import FleetBridgeMacTransport
         }
     }
     public func stop()async {let current=task;task=nil;current?.cancel();await current?.value}
-    func controlNowPlaying(_ command: FleetMusicCommand) async throws {
-        let key = try FleetMusicRouting.target(for: command, in: engine.state, at: Date())
+    func controlNowPlaying(_ command: FleetMusicCommand, sharedOnly: Bool) async throws {
+        let key = try FleetMusicRouting.target(for: command, in: engine.state, at: Date(), sharedOnly: sharedOnly)
         guard controllingMusic.insert(key).inserted else { throw FleetMusicError.busy }
         defer { controllingMusic.remove(key) }
 
@@ -35,9 +35,9 @@ import FleetBridgeMacTransport
         let arguments: [String]
         if key == "local" {
             guard let python = await python.path() else { throw FleetMusicError.unconfirmed }
-            guard try FleetMusicRouting.target(for: command, in: engine.state, at: Date()) == key else { throw FleetMusicError.changed }
+            guard try FleetMusicRouting.target(for: command, in: engine.state, at: Date(), sharedOnly: sharedOnly) == key else { throw FleetMusicError.changed }
             executable = python
-            arguments = [collector.path, "now-playing-control", command.action.rawValue, command.controlID]
+            arguments = [collector.path, "now-playing-control", command.action.rawValue, command.controlID] + (sharedOnly ? [] : ["--local-sources"])
         } else {
             guard let machine = engine.state.configuration.machines.first(where: { $0.id.uuidString == key && $0.enabled }),
                   let remote = RemoteCommand.nowPlayingArguments(destination: machine.destination, collectorPath: machine.collectorPath, command: command) else {
@@ -59,7 +59,7 @@ import FleetBridgeMacTransport
         var feeds=engine.state.feeds
         var requests:[Request]=[]
         if let executable=await python.path() {
-            requests.append(Request(id:"local",name:"This Mac",executable:executable,arguments:[collector.path,"snapshot","--json"],machine:nil))
+            requests.append(Request(id:"local",name:"This Mac",executable:executable,arguments:[collector.path,"snapshot","--json","--local-sources"],machine:nil))
         } else {
             var feed=feeds["local"] ?? FeedStatus(name:"This Mac")
             feed.error="Python 3.10 or later is unavailable";feed.refreshedAt=Date();feeds["local"]=feed
