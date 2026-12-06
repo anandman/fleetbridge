@@ -62,11 +62,17 @@ public final class ServiceHTTPServer:@unchecked Sendable {
     private func accept(_ connection:NWConnection) {
         guard connections.count<16 else {connection.cancel();return}
         connections[ObjectIdentifier(connection)]=connection;connection.start(queue:queue)
-        let timeout=DispatchWorkItem { [weak self,weak connection] in
-            guard let connection else {return};connection.cancel();self?.connections.removeValue(forKey:ObjectIdentifier(connection))
-        }
-        queue.asyncAfter(deadline:.now()+5,execute:timeout)
+        let timeout = startTimeout(for: connection, after: 5)
         receive(connection,buffer:Data(),timeout:timeout)
+    }
+    private func startTimeout(for connection: NWConnection, after seconds: TimeInterval) -> DispatchWorkItem {
+        let timeout = DispatchWorkItem { [weak self, weak connection] in
+            guard let connection else { return }
+            connection.cancel()
+            self?.connections.removeValue(forKey: ObjectIdentifier(connection))
+        }
+        queue.asyncAfter(deadline: .now() + seconds, execute: timeout)
+        return timeout
     }
     private func send(_ result:ServiceHTTPResult,head:Bool=false,to connection:NWConnection,timeout:DispatchWorkItem) {
         connection.send(content:result.encoded(head:head),completion:.contentProcessed { [weak self] _ in
@@ -82,9 +88,17 @@ public final class ServiceHTTPServer:@unchecked Sendable {
                 guard buffer.count<=limit else {throw ServiceHTTPError(status:413,message:"Request Too Large")}
                 if let request=try ServiceHTTPRequest.parse(buffer,maximumBodyBytes:self.maximumBodyBytes) {
                     let handler=self.handler
+                    let deadline: DispatchWorkItem
+                    if request.isMobileMusicAction {
+                        // SSH and the source helper may need longer than the request read deadline.
+                        timeout.cancel()
+                        deadline = self.startTimeout(for: connection, after: 14)
+                    } else {
+                        deadline = timeout
+                    }
                     Task {
                         let result=await handler(request)
-                        self.queue.async {self.send(result,head:request.method=="HEAD",to:connection,timeout:timeout)}
+                        self.queue.async {self.send(result,head:request.method=="HEAD",to:connection,timeout:deadline)}
                     }
                 } else if finished || error != nil {self.send(ServiceHTTPResult(status:400,message:"Bad Request"),to:connection,timeout:timeout)}
                 else {self.receive(connection,buffer:buffer,timeout:timeout)}

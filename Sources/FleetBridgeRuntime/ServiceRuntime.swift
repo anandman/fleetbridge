@@ -172,7 +172,7 @@ import FleetBridgeMacTransport
         }
         let server=try ServiceHTTPServer(port:requestedMobilePort,maximumBodyBytes:16384) { [weak self] request in
             guard let self else {return ServiceHTTPResult(status:503,message:"Unavailable")}
-            return await self.mobileRequest(request,router:router)
+            return await self.mobileRequest(request, router: router, token: token)
         }
         do {
             let port=try await server.start()
@@ -180,9 +180,17 @@ import FleetBridgeMacTransport
             notifications.activate(token: token)
         } catch {await server.stop();throw error}
     }
-    private func mobileRequest(_ request:ServiceHTTPRequest,router:ServiceRouter)->ServiceHTTPResult {
-        guard !shuttingDown else {return ServiceHTTPResult(status:503,message:"Unavailable")}
-        return router.respond(to:request)
+    private func mobileRequest(_ request: ServiceHTTPRequest, router: ServiceRouter, token: String) async -> ServiceHTTPResult {
+        guard !shuttingDown else { return ServiceHTTPResult(status: 503, message: "Unavailable") }
+        if request.isMobileMusicAction {
+            return await router.respondToMobileMusicControl(request) { command, target in
+                try await polling.controlMobileNowPlaying(command, target: target) {
+                    guard !self.shuttingDown else { throw FleetMusicError.unconfirmed }
+                    guard self.runningMobileToken == token else { throw MobileMusicAccessError.unauthorized }
+                }
+            }
+        }
+        return router.respond(to: request)
     }
     private func saveRegistry()throws {
         let registry=ServiceRegistry(instanceID:instanceID,processID:ProcessInfo.processInfo.processIdentifier,startedAt:startedAt,
