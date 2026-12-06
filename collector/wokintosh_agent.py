@@ -3115,6 +3115,7 @@ class LinuxNowPlayingSource:
         self.home = home
         self.startup = startup
         self.player = None
+        self.track = None
         self.target = None
         self.next_sample = 0
         self.last_settings = None
@@ -3123,7 +3124,7 @@ class LinuxNowPlayingSource:
         with open_music_sources(self.home) as directory:
             settings = read_music_settings(directory)
             if not settings['enabled']:
-                self.player = self.target = None
+                self.player = self.track = self.target = None
                 remove_source_file(directory, 'music.json')
                 return False
             requests = music_requests(directory)
@@ -3140,24 +3141,26 @@ class LinuxNowPlayingSource:
                 'title': '', 'artist': '', 'album': '', 'isPlaying': False, 'position': 0, 'duration': 0,
             }
             capabilities = {}
-            selected = None
+            selected = track = None
             if players:
                 selected, capabilities, playback, metadata = min(players, key=lambda player: (
                     ('Playing', 'Paused', 'Stopped').index(player[2]), player[0] != self.player, player[0][2]))
                 music = mpris_music(capabilities, playback, metadata, updated)
+                track_id = mpris_text(mpris_signal(metadata, 'mpris:trackid', 'o'))
+                track = (track_id, music['title'], music['artist'], music['album'], music['duration'])
             # Recheck consent after D-Bus observation and before publication.
             settings = read_music_settings(directory)
             if not settings['enabled']:
-                self.player = self.target = None
+                self.player = self.track = self.target = None
                 remove_source_file(directory, 'music.json')
                 return False
             if settings['allowControls'] and mpris_signal(capabilities, 'CanControl', 'b') is True:
-                if self.target is None or self.player != selected:
+                if self.target is None or (self.player, self.track) != (selected, track):
                     self.target = str(uuid.uuid4())
                 music['controlID'] = self.target
             else:
                 self.target = None
-            self.player = selected
+            self.player, self.track = selected, track
             provider_atomic_json(directory, 'music.json', {
                 'version': 1, 'generatedAt': updated, 'music': music, 'musicStartup': self.startup,
             })
@@ -3199,6 +3202,10 @@ class LinuxNowPlayingSource:
                 mpris_daemon_id(address, deadline) != daemon_id or
                 not read_music_settings(directory)['allowControls']):
             return 'unavailable'
+        if action in ('next', 'previous'):
+            # A second queued skip needs a new observation of the track.
+            self.target = None
+            self.next_sample = 0
         reply = mpris_call(address, deadline, owner, MPRIS_PATH, MPRIS_PLAYER, method)
         return 'ok' if reply is not None else 'error'
 

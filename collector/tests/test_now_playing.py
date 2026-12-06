@@ -9,6 +9,7 @@ import tempfile
 import threading
 import time
 import unittest
+import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
@@ -189,10 +190,14 @@ class NowPlayingTests(unittest.TestCase):
     def test_mpris_rotates_control_target_when_a_bus_reuses_the_player_name(self):
         self.check_mpris_targets('unix:path=/fictional/bus', bus_restarted=True)
 
-    def check_mpris_targets(self, address, bus_restarted=False):
+    def test_mpris_rotates_control_target_when_the_track_changes(self):
+        self.check_mpris_targets('unix:path=/fictional/bus', track_changed=True)
+
+    def check_mpris_targets(self, address, bus_restarted=False, track_changed=False):
         self.set_settings(allow_controls=True)
         client = agent.LinuxNowPlayingSource(self.home)
         owner = ':1.7'
+        track_id = '/fixture/first'
         bus_id = '635c0d84dadf4475aba349de3743ff1f'
         calls = []
 
@@ -218,6 +223,7 @@ class NowPlayingTests(unittest.TestCase):
                     'Position': typed('x', 12_500_000),
                     'Metadata': typed('a{sv}', {
                         'xesam:title': typed('s', 'Test Song'),
+                        'mpris:trackid': typed('o', track_id),
                         'xesam:artist': typed('as', ['Test Artist', 'Guest']),
                         'mpris:length': typed('x', 180_000_000),
                         'mpris:artUrl': typed('s', 'https://art.invalid/private')}),
@@ -250,11 +256,37 @@ class NowPlayingTests(unittest.TestCase):
             self.assertEqual(calls, [[':1.7', CONTROL_PATH, PLAYER, 'Next']])
             if bus_restarted:
                 bus_id = '325c0d84dadf4475aba349de3743ff1f'
+            elif track_changed:
+                track_id = '/fixture/replacement'
             else:
                 owner = ':1.8'
             self.assertEqual(request(target, time.time() + 2), 'denied')
             self.assertEqual(len(calls), 1)
             self.assertNotEqual(agent.read_shared_sources(self.home, self.now)['music']['controlID'], target)
+
+    def test_mpris_consumes_track_capability_after_first_queued_skip(self):
+        self.set_settings(allow_controls=True)
+        client = agent.LinuxNowPlayingSource(self.home)
+        address = 'unix:path=/fictional/bus'
+        daemon_id = '635c0d84dadf4475aba349de3743ff1f'
+        owner = ':1.7'
+        player = (address, daemon_id, MUSIC_NAME, owner)
+        properties = {'CanControl': typed('b', True), 'CanGoNext': typed('b', True)}
+        metadata = {'xesam:title': typed('s', 'Test Song'), 'mpris:trackid': typed('o', '/fictional/first')}
+        with patch.object(agent, 'mpris_players', return_value=(address, [(player, properties, 'Playing', metadata)])), \
+                patch.object(agent, 'mpris_owner', return_value=owner), \
+                patch.object(agent, 'mpris_daemon_id', return_value=daemon_id), \
+                patch.object(agent, 'mpris_call', return_value=b'') as calls:
+            client.poll()
+            target = agent.read_shared_sources(self.home, self.now)['music']['controlID']
+            ids = [str(uuid.uuid4()), str(uuid.uuid4())]
+            for rid in ids:
+                write_private(self.sources / (rid + '.request'), {
+                    'version': 1, 'id': rid, 'target': target, 'action': 'next', 'expiresAt': time.time() + 2})
+            client.poll()
+            self.assertEqual(calls.call_count, 1)
+            replies = [json.loads((self.sources / (rid + '.response')).read_text())['status'] for rid in ids]
+            self.assertCountEqual(replies, ['ok', 'unavailable'])
 
     def test_mpris_session_bus_failure_publishes_unavailable(self):
         self.set_settings(allow_controls=True)
