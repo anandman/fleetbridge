@@ -52,6 +52,11 @@ staged="$temporary/$(basename "$destination")"
 mkdir -p "$staged/Contents/MacOS"
 install -m 755 "$binary" "$staged/Contents/MacOS/fleetbridge-sources"
 install -m 644 "$script_directory/FleetBridgeSources.Info.plist" "$staged/Contents/Info.plist"
+version="$(sed -nE 's/^[[:space:]]*public static let current="([0-9]+\.[0-9]+\.[0-9]+)"[[:space:]]*$/\1/p' \
+    "$package_directory/Sources/FleetBridgeCore/ServiceStatus.swift")"
+[[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Unable to read the FleetBridge version" >&2; exit 1; }
+/usr/libexec/PlistBuddy -c "Set CFBundleShortVersionString $version" "$staged/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Set CFBundleVersion $version" "$staged/Contents/Info.plist"
 if "$strip_binary"; then
     /usr/bin/strip -S "$staged/Contents/MacOS/fleetbridge-sources"
 fi

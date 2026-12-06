@@ -2921,11 +2921,17 @@ def read_shared_sources(home, now):
             os.stat('music-settings.json', dir_fd=directory, follow_symlinks=False)
             settings = read_music_settings(directory)
             if settings['enabled']:
-                if current := read_current_music(directory, now, settings['allowControls']):
-                    if result is not None and 'calendar' in result:
-                        current['calendar'] = result['calendar']
-                        current['calendarGeneratedAt'] = result['generatedAt']
-                    return current
+                current = read_current_music(directory, now, settings['allowControls'])
+                if not current or 'music' not in current:
+                    updated = stamp(now)
+                    current = {'version': 1, 'generatedAt': updated, 'music': {
+                        'available': False, 'updatedAt': updated, 'status': 'Now Playing helper is not reporting',
+                        'title': '', 'artist': '', 'album': '', 'isPlaying': False, 'position': 0, 'duration': 0,
+                    }}
+                if result is not None and 'calendar' in result:
+                    current['calendar'] = result['calendar']
+                    current['calendarGeneratedAt'] = result['generatedAt']
+                return current
     except OSError:
         if not os.path.lexists(now_playing_directory(home) / 'music-settings.json'):
             return result

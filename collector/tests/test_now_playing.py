@@ -101,6 +101,25 @@ class NowPlayingTests(unittest.TestCase):
         self.assertEqual(result['generatedAt'], value['generatedAt'])
         self.assertEqual(result['calendar']['updatedAt'], value['calendar']['updatedAt'])
 
+    def test_enabled_helper_with_no_publication_reports_unavailable(self):
+        for with_legacy in (False, True):
+            with self.subTest(with_legacy=with_legacy):
+                if with_legacy:
+                    self.platform.return_value = 'Darwin'
+                    self.sources = self.home / 'Library/Application Support/FleetBridge/Sources'
+                    self.sources.mkdir(parents=True, mode=0o700)
+                    legacy = self.home / 'Library/Application Support/Wokintosh/shared-sources.json'
+                    legacy.parent.mkdir()
+                    write_private(legacy, publication())
+                self.set_settings(allow_controls=True)
+                snapshot = agent.read_shared_sources(self.home, self.now)
+                self.assertIsNotNone(snapshot)
+                self.assertFalse(snapshot['music']['available'])
+                self.assertEqual(snapshot['music']['status'], 'Now Playing helper is not reporting')
+                self.assertNotIn('controlID', snapshot['music'])
+                self.assertEqual('calendar' in snapshot, with_legacy)
+                self.assertNotIn('musicStartup', snapshot)
+
     def test_merge_retains_stale_legacy_calendar_publication_timestamp(self):
         self.platform.return_value = 'Darwin'
         self.sources = self.home / 'Library/Application Support/FleetBridge/Sources'
