@@ -12,7 +12,7 @@ public struct NowPlayingInfo: Equatable, Sendable {
     }
     public var hasTrack: Bool { !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 }
-public struct WeatherInfo: Equatable, Sendable {
+public struct WeatherInfo: Codable, Equatable, Sendable {
     public var temperature: Double?; public var condition: String; public var symbol: String
     public var status: String; public var place: String; public var updatedAt: Date?
     public init(temperature: Double? = nil, condition: String = "", symbol: String = "cloud.fill", status: String = "Choose a weather location in Settings", place: String = "", updatedAt: Date? = nil) {
@@ -89,11 +89,11 @@ public struct WeatherWidgetState: Sendable {
         return info
     }
 
-    private static func requestURL(_ options: WeatherWidgetOptions) -> URL? {
+    package static func requestURL(_ options: WeatherWidgetOptions) -> URL? {
         guard let latitude = options.latitude, let longitude = options.longitude else { return nil }
         return try? NativeSourceRequest.weatherURL(latitude: latitude, longitude: longitude, fahrenheit: options.fahrenheit)
     }
-    private static func displayPlace(_ options: WeatherWidgetOptions) -> String {
+    package static func displayPlace(_ options: WeatherWidgetOptions) -> String {
         let place = options.place.trimmingCharacters(in: .whitespacesAndNewlines)
         guard place.isEmpty, let latitude = options.latitude, let longitude = options.longitude else { return place }
         return String(format: "%.2f, %.2f", latitude, longitude)
@@ -190,7 +190,7 @@ public struct CalendarInfo: Equatable, Sendable {
         return ["blocked time", "busy", "private appointment"].contains(normalized)
     }
 }
-public struct PlaceResult: Identifiable, Equatable, Sendable {
+public struct PlaceResult: Codable, Identifiable, Equatable, Sendable {
     public var id: Int; public var name: String; public var country: String; public var latitude: Double; public var longitude: Double
     public init(id: Int, name: String, country: String, latitude: Double, longitude: Double) {
         self.id = id; self.name = name; self.country = country; self.latitude = latitude; self.longitude = longitude

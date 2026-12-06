@@ -62,14 +62,14 @@ private final class SignalWaiter:@unchecked Sendable {
         if command=="now-playing" {
             guard let registry=try ServiceRegistryFile.load(directory:directory) else {throw FleetBridgeError.unavailable}
             let client=try FleetBridgeClient(registry:registry)
-            let sources=try await client.nowPlaying()
+            let sources=try await client.nowPlaying(sharedOnly: true)
             if let actionName=options["--action"] {
                 guard let hostID=options["--host-id"],let action=NowPlayingAction(rawValue:actionName) else {throw UsageError()}
                 guard let source=sources.first(where:{$0.hostID==hostID}) else {throw FleetMusicError.changed}
                 guard let controlID=source.controlID else {
                     throw source.state == .ready ? FleetMusicError.disabled : FleetMusicError.changed
                 }
-                try await client.controlNowPlaying(FleetMusicCommand(hostID:hostID,controlID:controlID,action:action))
+                try await client.controlNowPlaying(FleetMusicCommand(hostID:hostID,controlID:controlID,action:action),sharedOnly:true)
                 print("{\"status\":\"ok\"}")
             } else {
                 let encoder=JSONEncoder()

@@ -140,6 +140,60 @@ class NowPlayingTests(unittest.TestCase):
         self.assertEqual(result['music']['title'], 'New Music')
         self.assertTrue(result['music']['isPlaying'])
 
+    def test_local_sources_wake_without_granting_remote_access(self):
+        self.platform.return_value = 'Darwin'
+        self.sources = self.home / 'Library/Application Support/FleetBridge/Sources'
+        self.sources.mkdir(parents=True, mode=0o700)
+        write_private(self.sources / 'music-settings.json',
+                      {'enabled': True, 'shareMusic': False, 'allowControls': False})
+        self.publish_music(controlID=TARGET)
+        write_private(self.sources / 'calendar-settings.json',
+                      {'enabled': True, 'shareCalendar': False, 'calendarIDs': []})
+        calendar = publication()
+        calendar.pop('music')
+        event = calendar['calendar']['events'][0]
+        event['startDate'] = agent.stamp(self.now + timedelta(minutes=30))
+        event['endDate'] = agent.stamp(self.now + timedelta(hours=1))
+        calendar['generatedAt'] = calendar['calendar']['updatedAt'] = agent.stamp(self.now)
+        calendar['calendarStartup'] = 'atLogin'
+        write_private(self.sources / 'calendar-local.json', calendar)
+        self.assertIsNone(agent.read_shared_sources(self.home, self.now))
+        local = agent.read_shared_sources(self.home, self.now, local_sources=True)
+        self.assertEqual(local['music']['controlID'], TARGET)
+        self.assertEqual(local['calendar']['events'][0]['id'], 'event-1')
+        self.assertEqual(local['calendarStartup'], 'atLogin')
+
+    def test_live_calendar_helper_respects_current_remote_selection_and_retains_music(self):
+        self.platform.return_value = 'Darwin'
+        self.sources = self.home / 'Library/Application Support/FleetBridge/Sources'
+        self.sources.mkdir(parents=True, mode=0o700)
+        self.set_settings()
+        current_music = self.publish_music()
+        calendar = publication()
+        calendar.pop('music')
+        event = calendar['calendar']['events'][0]
+        event['startDate'] = agent.stamp(self.now + timedelta(minutes=30))
+        event['endDate'] = agent.stamp(self.now + timedelta(hours=1))
+        calendar['generatedAt'] = agent.stamp(self.now - timedelta(seconds=30))
+        calendar['calendar']['updatedAt'] = calendar['generatedAt']
+        calendar['calendarStartup'] = 'atLogin'
+        write_private(self.sources / 'calendar.json', calendar)
+        settings = self.sources / 'calendar-settings.json'
+        write_private(settings, {'enabled': True, 'shareCalendar': True, 'calendarIDs': ['selected']})
+        shared = agent.read_shared_sources(self.home, self.now)
+        self.assertEqual(shared['calendarGeneratedAt'], calendar['generatedAt'])
+        self.assertEqual(shared['generatedAt'], current_music['generatedAt'])
+        self.assertEqual(shared['calendar']['events'][0]['id'], 'event-1')
+        self.assertEqual(shared['calendarStartup'], 'atLogin')
+        write_private(settings, {'enabled': True, 'shareCalendar': True, 'calendarIDs': []})
+        shared = agent.read_shared_sources(self.home, self.now)
+        self.assertEqual(shared['calendar']['events'], [])
+        self.assertEqual(shared['calendar']['calendars'], [])
+        write_private(settings, {'enabled': True, 'shareCalendar': False, 'calendarIDs': []})
+        shared = agent.read_shared_sources(self.home, self.now)
+        self.assertNotIn('calendar', shared)
+        self.assertEqual(shared['music']['title'], 'Fictional Song')
+
     def test_control_rejects_disabled_consent_without_creating_request(self):
         self.set_settings()
         self.publish_music(controlID=TARGET)
@@ -372,7 +426,7 @@ class NowPlayingTests(unittest.TestCase):
             fail_start = False
             agent.manage_now_playing(self.home, 'enable')
             state = agent.manage_now_playing(self.home, 'restart')
-            self.assertEqual(state, {'enabled': True, 'allowControls': False, 'startup': 'atLogin'})
+            self.assertEqual(state, {'enabled': True, 'shareMusic': True, 'allowControls': False, 'startup': 'atLogin'})
 
 
 if __name__ == '__main__':

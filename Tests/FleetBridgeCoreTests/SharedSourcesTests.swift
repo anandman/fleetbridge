@@ -71,6 +71,24 @@ final class SharedSourcesTests:XCTestCase {
         XCTAssertTrue(off.title.isEmpty)
         XCTAssertNil(off.artworkBase64)
     }
+    func testLocalCalendarSnapshotCanCarryMoreEventsThanRemotePublication() throws {
+        let entries = (0..<400).map {
+            CalendarEntry(id: "local-\($0)", title: "Fixture", startDate: now, endDate: now.addingTimeInterval(3600),
+                          isAllDay: false, calendarID: "selected", calendarTitle: "Fixture")
+        }
+        let info = CalendarInfo(events: entries, status: "Fixture", authorized: true,
+                                calendars: [CalendarDescriptor(id: "selected", title: "Fixture", sourceTitle: "Fixture")])
+        var calendar = SharedCalendar(info: info, available: true, calendarIDs: ["selected"], at: now)
+        XCTAssertEqual(calendar.events.count, 256)
+        calendar.events = entries
+        let shared = SharedSourcesSnapshot(generatedAt: now, calendar: calendar, calendarStartup: .atLogin)
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let snapshot = try Snapshot.decode(encoder.encode(makeSnapshot(id: "local", shared: shared)))
+        XCTAssertEqual(snapshot.sharedSources?.calendar?.events.count, 400)
+        XCTAssertEqual(snapshot.sharedSources?.calendarStartup, .atLogin)
+    }
+
     func testRemoteWarningReservesTheSameCalendarCapacityAsItsContent() {
         let source=RemoteSourceStatus(name:"Build Mac",state:.offline,updatedAt:now)
         let layout=NativeWidgetSourceLayout(height:98.5,textScale:1,source:source)

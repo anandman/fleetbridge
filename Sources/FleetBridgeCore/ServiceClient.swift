@@ -39,17 +39,31 @@ public final class FleetBridgeClient:@unchecked Sendable {
         let data=try await request("v1/agent-actions",body:body,action:true)
         do {return try decodeSnapshot(data)} catch {throw AgentControlError.unconfirmed}
     }
-    public func nowPlaying() async throws -> [FleetMusicSource] {
-        try JSONDecoder().decode([FleetMusicSource].self, from: await request("v1/now-playing"))
+    public func nowPlaying(sharedOnly: Bool = false) async throws -> [FleetMusicSource] {
+        try JSONDecoder().decode([FleetMusicSource].self, from: await request(sharedOnly ? "v1/shared-now-playing" : "v1/now-playing"))
     }
 
-    public func controlNowPlaying(_ command: FleetMusicCommand) async throws {
+    public func controlNowPlaying(_ command: FleetMusicCommand, sharedOnly: Bool = false) async throws {
         guard command.isValid else { throw FleetMusicError.invalid }
-        let data = try await request("v1/now-playing", body: JSONEncoder().encode(command), musicAction: true)
+        let data = try await request(sharedOnly ? "v1/shared-now-playing" : "v1/now-playing", body: JSONEncoder().encode(command), musicAction: true)
         guard (try? JSONDecoder().decode([String: String].self, from: data)["status"]) == "ok" else {
             throw FleetMusicError.unconfirmed
         }
     }
+
+    public func configureWeather(_ locations: [FleetWeatherLocation]) async throws {
+        _ = try await request("v1/weather", body: JSONEncoder().encode(locations))
+    }
+
+    public func weather() async throws -> [FleetWeatherReading] {
+        try JSONDecoder().decode([FleetWeatherReading].self, from: await request("v1/weather"))
+    }
+
+    public func searchWeatherPlaces(_ query: String) async throws -> [PlaceResult] {
+        let body = try JSONEncoder().encode(FleetWeatherSearch(query: query))
+        return try JSONDecoder().decode([PlaceResult].self, from: await request("v1/weather/search", body: body))
+    }
+
     private func decodeSnapshot(_ data:Data)throws->FleetBridgeSnapshot {
         let value=try JSONDecoder().decode(FleetBridgeSnapshot.self,from:data)
         guard value.protocolVersion==1,value.state.version==1 else {throw FleetBridgeError.unsupported}

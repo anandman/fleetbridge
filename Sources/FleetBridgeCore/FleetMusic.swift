@@ -9,6 +9,15 @@ public enum MusicStartup: String, Codable, Sendable {
     }
 }
 
+public enum MusicSharing: String, Codable, Sendable {
+    case off, readOnly, controls
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        self = (try? container.decode(String.self)).flatMap(Self.init(rawValue:)) ?? .off
+    }
+}
+
 public enum NowPlayingAction: String, Codable, CaseIterable, Sendable {
     case play, pause, next, previous
 }

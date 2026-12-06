@@ -8,13 +8,13 @@ FleetBridge collects machine and coding-agent status and provides one shared age
 - **Collectors:** Python 3.10+ standard library, macOS or Linux. Observe Claude Code, Codex, Antigravity and OpenCode plus CPU, RAM and disks. Antigravity/OpenCode remain Untested. Collector and hook identifiers stay compatible with existing installations; polling never installs hooks.
 - **Clients:** Wokintosh is the Mac dashboard. Commandore Alpha is the iPhone/iPad app and widgets. Both use the same state. Collectors automatically discover a running local Rex server on macOS and Linux and can read OSC 7501 status. Opt-in Needs You and Done push alerts are available in push-enabled Commandore builds.
 
-One backend carries machine, Now Playing, and Calendar snapshots. The standalone macOS Now Playing helper and Linux MPRIS source work in the source user's login session. Wokintosh continues to read and share Calendar on source Macs. Quitting the display-side Wokintosh leaves FleetBridge collection and Agent publishing active.
+FleetBridge collects machine, agent, Now Playing, Calendar, and weather data. FleetBridge Sources has macOS permission controls for Apple Music and Calendar and can start in the source user’s login session. Linux Now Playing uses MPRIS. The hub fetches weather for the dashboard's configured locations and keeps collecting while Wokintosh is closed.
 
 ## Packages and versions
 
 `FleetBridgeCore` contains portable models, rendering/tracking, protocol-1 mobile contracts and clients. `FleetBridgeMacTransport` contains SSH/process/Python and explicit collector installation transport. `FleetBridgeRuntime` contains the authority, polling and HTTP service. `FleetBridgeHosting` installs and connects to the shared user service. `CollectorResources` contains the canonical Python collector. The `fleetbridge` executable is macOS-only; iOS clients depend only on Core.
 
-Clients pin an immutable FleetBridge revision or release from `https://github.com/anandman/fleetbridge.git`. Minimum iOS/iPadOS version is 17. The original 0.1.0 release retains its `CommandoreCore` product through the old repository URL redirect. FleetBridge 0.3.5 bundles collector 2.1.8. Encrypted alert previews can identify a session for Commandore. The collector provides a private, on-demand Rex pane lookup for Mac navigation. The collector also keeps goal records compact and recovers older automatic records that included background tasks. Claude background handoffs keep a single active session and suppress mirrored completions from the original terminal. The collector snapshot and mobile protocols remain version 1.
+Clients pin an immutable FleetBridge revision or release from `https://github.com/anandman/fleetbridge.git`. Minimum iOS/iPadOS version is 17. The original 0.1.0 release retains its `CommandoreCore` product through the old repository URL redirect. FleetBridge 0.3.6 bundles collector 2.1.9. Encrypted alert previews can identify a session for Commandore. The collector provides a private, on-demand Rex pane lookup for Mac navigation. The collector also keeps goal records compact and recovers older automatic records that included background tasks. Claude background handoffs keep a single active session and suppress mirrored completions from the original terminal. The collector snapshot and mobile protocols remain version 1.
 
 ## Automatic installation
 
@@ -46,6 +46,12 @@ wokintosh-agent now-playing --hub example-hub --host-id SOURCE_ID --action pause
 ```
 
 Available actions are `play`, `pause`, `next`, and `previous`. A source can enable metadata sharing on its own. It handles each requested action only while controls remain enabled and the selected source is current. The hub uses its local administration interface for these desktop requests. Linux reaches it through the existing trusted SSH login. No pairing or administration key needs to be copied to Linux. Native source settings stay on the source account and outside setup exports.
+
+## Calendar and weather
+
+To supply calendars on a Mac, open FleetBridge Sources on that Mac, connect Calendar, and grant full Calendar access when asked. Choose which calendars to share through the collector. Widgets on the same Mac can display locally available calendars without enabling sharing. Remote snapshots contain only selected calendars and upcoming event titles and times. The FleetBridge Sources login item continues collection when Wokintosh is closed.
+
+Add or edit a Weather widget in Wokintosh to choose a location and units. FleetBridge remembers those choices privately and reads forecasts in the background. The weather provider receives the chosen location or search terms when a forecast or place lookup is requested.
 
 ## Commandore push notifications
 

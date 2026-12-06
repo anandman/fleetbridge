@@ -13,6 +13,7 @@ import FleetBridgeMacTransport
     private let requestedMobilePort:UInt16
     private let adminToken:String
     private let polling:ServicePolling
+    private let weather: WeatherService
     private let notifications: AgentNotificationDelivery
     private var adminServer:ServiceHTTPServer?
     private var mobileServer:ServiceHTTPServer?
@@ -36,6 +37,7 @@ import FleetBridgeMacTransport
         adminToken=try ServicePrivateFiles.randomToken()
         polling=ServicePolling(engine:engine,collector:collector,interval:pollInterval)
         notifications = AgentNotificationDelivery(directory: self.directory, engine: engine)
+        weather = WeatherService(directory: self.directory)
         polling.didIngest = { [weak notifications] snapshot, now in
             notifications?.observe(snapshot, at: now)
         }
@@ -48,6 +50,7 @@ import FleetBridgeMacTransport
     public func start()async throws {
         try store.save(engine.state)
         let router=ServiceRouter(engine:engine,interface:.admin,token:adminToken)
+        router.weatherService = weather
         router.statusProvider={ [weak self] in self?.status }
         router.pairingProvider={ [weak self] in
             guard let self else {throw FleetBridgeError.unavailable}
@@ -72,6 +75,7 @@ import FleetBridgeMacTransport
         do {try await synchronizeMobile(createIfMissing:false)}
         catch {connectionProblem="Private publishing could not be started"}
         try saveRegistry();polling.start()
+        weather.start()
         recoveryTask=Task { [weak self] in
             while !Task.isCancelled {
                 guard let interval=self?.recoveryInterval else {return}
@@ -93,6 +97,7 @@ import FleetBridgeMacTransport
         if let server=adminServer {await server.stop()};adminServer=nil
         if let server=mobileServer {await server.stop()};mobileServer=nil
         await polling.stop()
+        await weather.stop()
         await notifications.shutdown()
         if let saved=try? ServiceRegistryFile.load(directory:directory),saved.instanceID==instanceID {
             try? FileManager.default.removeItem(at:directory.appendingPathComponent("service.json"))
@@ -101,8 +106,14 @@ import FleetBridgeMacTransport
     }
     private func adminRequest(_ request:ServiceHTTPRequest,router:ServiceRouter)async->ServiceHTTPResult {
         guard !shuttingDown else {return ServiceHTTPResult(status:503,message:"Unavailable")}
-        if request.method=="POST",request.path=="/v1/now-playing" {
-            return await router.respondToNowPlayingControl(request,perform:polling.controlNowPlaying)
+        if request.method=="POST",["/v1/now-playing","/v1/shared-now-playing"].contains(request.path) {
+            let sharedOnly=request.path=="/v1/shared-now-playing"
+            return await router.respondToNowPlayingControl(request) { [polling] command in
+                try await polling.controlNowPlaying(command,sharedOnly:sharedOnly)
+            }
+        }
+        if request.method == "POST", request.path == "/v1/weather/search" {
+            return await router.respondToWeatherSearch(request)
         }
         let wasPublishing=engine.state.configuration.publishing.enabled
         let reply=router.respond(to:request)

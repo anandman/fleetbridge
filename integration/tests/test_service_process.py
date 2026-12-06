@@ -60,6 +60,8 @@ shared={'version':1,'generatedAt':iso(now),
  'events':[{'id':'fixture-event','title':'Fixture event','startDate':iso(now+d.timedelta(hours=1)),'endDate':iso(now+d.timedelta(hours=2)),'isAllDay':False,'calendarID':'fixture-calendar','calendarTitle':'Fixture calendar'}]}}
 if (root/'allow-playback').exists():
     shared['music']['controlID']='2e6e9164-e77c-4dd5-80a6-488d021028bd'
+    permission=root/'music-sharing'
+    shared['musicSharing']=permission.read_text() if permission.exists() else 'controls'
 print(json.dumps({'schemaVersion':1,'host':{'id':'machine','name':'Fixture Mac','platform':'macos'},'generatedAt':iso(now),
  'sessions':[{'id':'fixture','provider':'codex','title':'Fixture task','project':'/fixtures/demo','state':mode['state'],'updatedAt':mode['updatedAt']}],
  'system':{'cpuPercent':42},'sharedSources':shared}))
@@ -214,6 +216,33 @@ print(json.dumps({'schemaVersion':1,'host':{'id':'machine','name':'Fixture Mac',
         self.wait(lambda: "controlID" not in self.request(admin_port, path, admin_token)[1][0],
                   "source playback opt-out")
         self.assertEqual(self.request(admin_port, path, admin_token, command)[0], 403)
+
+    def test_cli_does_not_disclose_local_only_music_or_authorize_remote_controls(self):
+        (self.root / "allow-playback").touch()
+        permission = self.root / "music-sharing"
+        permission.write_text("off")
+        self.start()
+        cli = [str(self.binary), "now-playing", "--data-dir", str(self.profile)]
+        result = subprocess.run(cli, check=True, capture_output=True, text=True, timeout=8)
+        self.assertEqual(json.loads(result.stdout), [])
+        admin_port, admin_token = self.registry["adminPort"], self.registry["adminToken"]
+        status, local = self.request(admin_port, "/v1/now-playing", admin_token)
+        self.assertEqual(status, 200)
+        source, = local
+        self.assertEqual(source["title"], "Fixture song")
+        command = {"hostID": source["hostID"], "controlID": source["controlID"], "action": "next"}
+        self.assertEqual(self.request(admin_port, "/v1/shared-now-playing", admin_token, command)[0], 403)
+        self.assertEqual(self.request(admin_port, "/v1/now-playing", admin_token, command)[0], 200)
+        action_file = self.root / "playback-action.json"
+        self.assertEqual(json.loads(action_file.read_text()), ["next", source["controlID"], "--local-sources"])
+        permission.write_text("readOnly")
+        def remotely_visible():
+            status, sources = self.request(admin_port, "/v1/shared-now-playing", admin_token)
+            return sources[0] if status == 200 and sources else None
+        shared = self.wait(remotely_visible, "read-only sharing")
+        self.assertNotIn("controlID", shared)
+        self.assertEqual(shared["title"], "Fixture song")
+        self.assertEqual(self.request(admin_port, "/v1/shared-now-playing", admin_token, command)[0], 403)
 
     def test_handoff_retries_after_acknowledgement_without_overwriting_new_state(self):
         self.start()
