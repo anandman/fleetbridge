@@ -63,6 +63,51 @@ final class DeviceWidgetTests: XCTestCase {
         }
     }
 
+    func testVersionOneDeviceFeedIncludesPlaybackTimingFromSourceObservation() throws {
+        var state = fixture()
+        let remote = try XCTUnwrap(state.configuration.machines.first)
+        state.feeds[remote.id.uuidString]?.snapshot?.sharedSources?.music?.position = 15.5
+        state.feeds[remote.id.uuidString]?.snapshot?.sharedSources?.music?.duration = 180.25
+        state.configuration.publishing.deviceWidgets = DeviceWidgetPublishing(musicHostIDs: ["remote-host"])
+        let mobile = ServiceRouter(engine: AgentStateEngine(state: state), interface: .mobile, token: token)
+        let result = mobile.respond(to: request("GET", "/v1/device-widgets"), at: now.addingTimeInterval(8))
+        XCTAssertEqual(result.status, 200)
+        let envelope = try XCTUnwrap(JSONSerialization.jsonObject(with: result.body) as? [String: Any])
+        XCTAssertEqual(envelope["version"] as? Int, 1)
+        let music = try XCTUnwrap((envelope["music"] as? [[String: Any]])?.first)
+        XCTAssertEqual(music["position"] as? Double, 15.5)
+        XCTAssertEqual(music["duration"] as? Double, 180.25)
+        XCTAssertEqual(music["observedAt"] as? Double, now.timeIntervalSinceReferenceDate)
+        XCTAssertEqual(music["isPlaying"] as? Bool, false)
+    }
+
+    func testSystemFeedSuppressesOnlyMacRecoveryWithMatchingStartupReading() throws {
+        var state = fixture()
+        state.configuration.publishing.deviceWidgets = DeviceWidgetPublishing(systemHostIDs: ["local-host"])
+        let startup = DriveReading(id: "/", name: "System", mountPoint: "/", freeBytes: 161027182592, totalBytes: 494332366848)
+        var recovery = DriveReading(id: "/Volumes/Recovery", name: "Recovery", mountPoint: "/Volumes/Recovery",
+                                    freeBytes: 161027182592, totalBytes: 494332366848)
+        let external = DriveReading(id: "/Volumes/Wokintosh HD", name: "Wokintosh HD", mountPoint: "/Volumes/Wokintosh HD",
+                                    freeBytes: 1439173386240, totalBytes: 2048198492160)
+        let sameName = DriveReading(id: "/Volumes/External Recovery", name: "Recovery", mountPoint: "/Volumes/External Recovery",
+                                    freeBytes: 161027182592, totalBytes: 494332366848)
+        state.feeds["local"]?.snapshot?.system.drives = [recovery, external, startup, sameName]
+        func names() throws -> [String] {
+            let feed = try DeviceWidgetRouting.feed(in: state, at: now)
+            return try XCTUnwrap(feed.systems.first).drives.map(\.name)
+        }
+        XCTAssertEqual(try names(), ["Startup disk", "Wokintosh HD", "Recovery"])
+
+        state.feeds["local"]?.snapshot?.host.platform = "linux"
+        XCTAssertEqual(try names(), ["Startup disk", "Recovery", "Wokintosh HD", "Recovery"])
+        state.feeds["local"]?.snapshot?.host.platform = "macos"
+        recovery.freeBytes = 10
+        state.feeds["local"]?.snapshot?.system.drives = [startup, recovery, external]
+        XCTAssertEqual(try names(), ["Startup disk", "Recovery", "Wokintosh HD"])
+        state.feeds["local"]?.snapshot?.system.drives = [recovery, external]
+        XCTAssertEqual(try names(), ["Recovery", "Wokintosh HD"])
+    }
+
     func testReadOnlyHubAndReadOnlySourceWithholdPlaybackCapability() throws {
         var state = fixture()
         state.configuration.publishing.deviceWidgets = DeviceWidgetPublishing(musicHostIDs: ["remote-host"])

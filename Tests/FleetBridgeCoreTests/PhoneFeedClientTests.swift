@@ -84,6 +84,38 @@ final class PhoneFeedClientTests:XCTestCase {
         }
     }
 
+    func testDeviceFeedDecodesVersionOneMusicRowsWithoutTiming() throws {
+        let row: [String: Any] = ["hostID": "host", "name": "Mac", "observedAt": now.timeIntervalSinceReferenceDate,
+                                  "state": "ready", "title": "Song", "artist": "", "album": "", "isPlaying": true]
+        let envelope: [String: Any] = ["version": 1, "publisherID": UUID().uuidString, "generatedAt": now.timeIntervalSinceReferenceDate,
+                                       "music": [row], "systems": []]
+        let feed = try DeviceWidgetFeed.decode(JSONSerialization.data(withJSONObject: envelope))
+        let track = try XCTUnwrap(feed.music.first)
+        XCTAssertEqual(track.title, "Song")
+        XCTAssertNil(track.position)
+        XCTAssertNil(track.duration)
+    }
+
+    func testDeviceMusicOmitsUnavailableTimingWhilePreservingTrack() throws {
+        let cases: [(Double?, Double?, RemoteSourceState)] = [
+            (nil, 30, .ready), (3, nil, .ready), (0, 0, .ready), (-1, 30, .ready), (31, 30, .ready),
+            (.nan, 30, .ready), (1, .infinity, .ready), (1, 604801, .ready), (1, 30, .stale), (1, 30, .offline)
+        ]
+        for (position, duration, state) in cases {
+            let track = DeviceWidgetMusic(hostID: "host", name: "Mac", observedAt: now, state: state,
+                                          title: "Song", position: position, duration: duration)
+            XCTAssertEqual(track.title, "Song")
+            XCTAssertNil(track.position)
+            XCTAssertNil(track.duration)
+        }
+        let firstSample = DeviceWidgetMusic(hostID: "host", name: "Mac", observedAt: now, state: .ready,
+                                            title: "Song", position: 0, duration: 604800)
+        let existing = DeviceWidgetFeed(publisherID: UUID(), generatedAt: now, music: [firstSample])
+        let decoded = try DeviceWidgetFeed.decode(existing.encoded())
+        XCTAssertEqual(decoded.music.first?.position, 0)
+        XCTAssertEqual(decoded.music.first?.duration, 604800)
+    }
+
     func testMusicActionUsesPrivatePostAndOnly401RevokesPairing() async throws {
         let command = MobileMusicCommand(publisherID: UUID(), command: FleetMusicCommand(hostID: "host",
                                          controlID: "2e6e9164-e77c-4dd5-80a6-488d021028bd", action: .pause))

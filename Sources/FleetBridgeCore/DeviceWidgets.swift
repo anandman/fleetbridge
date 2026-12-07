@@ -79,7 +79,8 @@ public struct DeviceWidgetFeed: Codable, Equatable, Sendable {
               music.allSatisfy({
                   ($0.observedAt?.timeIntervalSinceReferenceDate.isFinite ?? true) &&
                   ($0.artwork?.count ?? 0) <= SharedMusic.maximumArtworkBytes &&
-                  ($0.controlID == nil || ($0.state == .ready && FleetMusicCommand.validControlID($0.controlID)))
+                  ($0.controlID == nil || ($0.state == .ready && FleetMusicCommand.validControlID($0.controlID))) &&
+                  $0.hasValidTiming
               }),
               systems.allSatisfy({
                   ($0.observedAt?.timeIntervalSinceReferenceDate.isFinite ?? true) &&
@@ -103,10 +104,13 @@ public struct DeviceWidgetMusic: Codable, Equatable, Sendable {
     public let isPlaying: Bool
     public let controlID: String?
     public let artwork: Data?
+    /// Playback position and track duration in seconds, measured at observedAt.
+    public let position: Double?
+    public let duration: Double?
 
     public init(hostID: String, name: String, observedAt: Date? = nil, state: RemoteSourceState,
                 title: String = "", artist: String = "", album: String = "", isPlaying: Bool = false,
-                controlID: String? = nil, artwork: Data? = nil) {
+                controlID: String? = nil, artwork: Data? = nil, position: Double? = nil, duration: Double? = nil) {
         self.hostID = hostID
         self.name = name
         self.observedAt = observedAt
@@ -117,6 +121,20 @@ public struct DeviceWidgetMusic: Codable, Equatable, Sendable {
         self.isPlaying = isPlaying
         self.controlID = controlID
         self.artwork = artwork
+        let hasTiming = Self.canShowTiming(state: state, title: title, observedAt: observedAt, position: position, duration: duration)
+        self.position = hasTiming ? position : nil
+        self.duration = hasTiming ? duration : nil
+    }
+
+    fileprivate var hasValidTiming: Bool {
+        (position == nil && duration == nil) ||
+            Self.canShowTiming(state: state, title: title, observedAt: observedAt, position: position, duration: duration)
+    }
+
+    private static func canShowTiming(state: RemoteSourceState, title: String, observedAt: Date?,
+                                      position: Double?, duration: Double?) -> Bool {
+        guard state == .ready, !title.isEmpty, observedAt != nil, let position, let duration else { return false }
+        return duration > 0 && duration <= 604800 && position >= 0 && position <= duration
     }
 }
 

@@ -28,7 +28,8 @@ enum DeviceWidgetRouting {
             return DeviceWidgetMusic(hostID: source.hostID, name: machineName(feed), observedAt: source.updatedAt,
                                      state: source.state, title: text(source.title, maxBytes: 384), artist: text(source.artist, maxBytes: 384),
                                      album: text(source.album, maxBytes: 384), isPlaying: source.isPlaying,
-                                     controlID: options.allowMusicControls ? source.controlID : nil, artwork: artwork)
+                                     controlID: options.allowMusicControls ? source.controlID : nil, artwork: artwork,
+                                     position: source.position, duration: source.duration)
         }
         let systems = options.systemHostIDs.compactMap { hostID -> DeviceWidgetSystem? in
             guard let matches = feedsByHost[hostID], matches.count == 1,
@@ -59,15 +60,24 @@ enum DeviceWidgetRouting {
         let cpuPercent = SystemMetricFraction.cpu(reading.cpuPercent) == nil ? nil : reading.cpuPercent
         return DeviceWidgetSystem(hostID: snapshot.host.id, name: machineName(feed), observedAt: observedAt,
                                   state: sourceState, cpuPercent: cpuPercent, memoryUsedBytes: reading.memoryUsedBytes,
-                                  memoryTotalBytes: reading.memoryTotalBytes, drives: drives(reading))
+                                  memoryTotalBytes: reading.memoryTotalBytes, drives: drives(reading, platform: snapshot.host.platform))
     }
 
-    private static func drives(_ reading: SystemReading) -> [DeviceWidgetDrive] {
+    private static func drives(_ reading: SystemReading, platform: String) -> [DeviceWidgetDrive] {
         let source = reading.drives ?? []
         if source.isEmpty, reading.diskFreeBytes != nil || reading.diskTotalBytes != nil {
             return [DeviceWidgetDrive(name: "Startup disk", freeBytes: reading.diskFreeBytes, totalBytes: reading.diskTotalBytes)]
         }
-        let ordered = source.filter(SystemDrivePresentation.isStartup) + source.filter { !SystemDrivePresentation.isStartup($0) }
+        let startup = source.first { $0.id == "/" && $0.mountPoint == "/" }
+        let recoveryMount = "/Volumes/Recovery"
+        let volumes = source.filter { drive in
+            // Older collectors lack APFS roles. Require the macOS Recovery
+            // mount signature and matching startup space before suppressing it.
+            guard platform == "macos", drive.id == recoveryMount, drive.mountPoint == recoveryMount, drive.name == "Recovery",
+                  let total = startup?.totalBytes, let free = startup?.freeBytes, total > 0, free <= total else { return true }
+            return drive.totalBytes != total || drive.freeBytes != free
+        }
+        let ordered = volumes.filter(SystemDrivePresentation.isStartup) + volumes.filter { !SystemDrivePresentation.isStartup($0) }
         return ordered.prefix(DeviceWidgetFeed.maximumDrivesPerHost).map { drive in
             let label = SystemDrivePresentation.label(for: drive)
             let safeLabel = label.isEmpty || label.contains("/") || label.contains("\\") ? "Drive" : text(label, maxBytes: 120)

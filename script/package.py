@@ -27,7 +27,7 @@ def package(output):
             member.compress_type = zipfile.ZIP_DEFLATED
             result.writestr(member, data)
     manifest = {"format": "dev.commandore.collectors", "version": 1,
-                "coreVersion": "0.3.7", "collectorVersion": version,
+                "coreVersion": "0.3.8", "collectorVersion": version,
                 "sha256": hashlib.sha256(source).hexdigest(),
                 "archive": archive.name,
                 "archiveSHA256": hashlib.sha256(archive.read_bytes()).hexdigest()}
