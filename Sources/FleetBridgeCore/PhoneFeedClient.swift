@@ -27,7 +27,7 @@ public final class PhoneFeedClient:@unchecked Sendable {
         request.setValue("Bearer "+pairing.token,forHTTPHeaderField:"Authorization")
         request.setValue("application/json",forHTTPHeaderField:"Accept")
         request.setValue("no-store",forHTTPHeaderField:"Cache-Control")
-        return try PublishedWidgetFeed.decode(await send(request,command:false))
+        return try PublishedWidgetFeed.decode(await send(request,kind:.legacyRead))
     }
     public func perform(_ command:AgentControlCommand,pairing:PhonePairing)async throws->PublishedWidgetFeed {
         var request=URLRequest(url:pairing.endpointURL.deletingLastPathComponent().appendingPathComponent("agent-actions"))
@@ -36,7 +36,7 @@ public final class PhoneFeedClient:@unchecked Sendable {
         request.setValue("application/json",forHTTPHeaderField:"Content-Type")
         request.setValue("application/json",forHTTPHeaderField:"Accept")
         request.setValue("no-store",forHTTPHeaderField:"Cache-Control")
-        return try PublishedWidgetFeed.decode(await send(request,command:true))
+        return try PublishedWidgetFeed.decode(await send(request,kind:.agentControl))
     }
     public func updateNotifications(_ registration:AgentNotificationRegistration,pairing:PhonePairing)async throws->AgentNotificationReceipt {
         var request=URLRequest(url:pairing.endpointURL.deletingLastPathComponent().appendingPathComponent("notifications"))
@@ -46,11 +46,36 @@ public final class PhoneFeedClient:@unchecked Sendable {
         request.setValue("application/json",forHTTPHeaderField:"Content-Type")
         request.setValue("application/json",forHTTPHeaderField:"Accept")
         request.setValue("no-store",forHTTPHeaderField:"Cache-Control")
-        let data=try await send(request,command:false,maximumBytes:AgentNotificationRegistration.maximumBytes)
+        let data=try await send(request,kind:.legacyRead,maximumBytes:AgentNotificationRegistration.maximumBytes)
         return try JSONDecoder().decode(AgentNotificationReceipt.self,from:data)
     }
-    private func send(_ request:URLRequest,command:Bool,maximumBytes:Int=PublishedWidgetFeed.maximumBytes)async throws->Data {
-        let operation=PhoneFetchOperation(command:command,maximumBytes:maximumBytes)
+    public func fetchDeviceWidgets(_ pairing: PhonePairing) async throws -> DeviceWidgetFeed {
+        let request = deviceRequest("device-widgets", pairing: pairing)
+        return try DeviceWidgetFeed.decode(await send(request, kind: .deviceWidgets, maximumBytes: DeviceWidgetFeed.maximumBytes))
+    }
+
+    public func performMusic(_ command: MobileMusicCommand, pairing: PhonePairing) async throws {
+        guard command.command.isValid else { throw FleetMusicError.invalid }
+        var request = deviceRequest("music-actions", pairing: pairing)
+        request.httpMethod = "POST"
+        request.httpBody = try JSONEncoder().encode(command)
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let data = try await send(request, kind: .musicControl, maximumBytes: 4096)
+        guard let receipt = try? JSONDecoder().decode([String: String].self, from: data), receipt["status"] == "ok" else {
+            throw FleetMusicError.unconfirmed
+        }
+    }
+
+    private func deviceRequest(_ path: String, pairing: PhonePairing) -> URLRequest {
+        var request = URLRequest(url: pairing.endpointURL.deletingLastPathComponent().appendingPathComponent(path))
+        request.setValue("Bearer " + pairing.token, forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
+        return request
+    }
+
+    private func send(_ request:URLRequest,kind:PhoneRequestKind,maximumBytes:Int=PublishedWidgetFeed.maximumBytes)async throws->Data {
+        let operation=PhoneFetchOperation(kind:kind,maximumBytes:maximumBytes)
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation {continuation in
                 operation.start(request,configuration:configuration,continuation:continuation)
@@ -59,13 +84,39 @@ public final class PhoneFeedClient:@unchecked Sendable {
     }
 }
 
+private enum PhoneRequestKind {
+    case legacyRead, agentControl, deviceWidgets, musicControl
+
+    func rejection(status: Int) -> Error {
+        if status == 401 { return PhoneFetchError.unauthorized }
+        switch self {
+        case .legacyRead:
+            return status == 403 ? PhoneFetchError.unauthorized : PhoneFetchError.unavailable
+        case .agentControl:
+            if [403, 405].contains(status) { return AgentControlError.disabled }
+            if status == 409 { return AgentControlError.conflict }
+            return PhoneFetchError.unavailable
+        case .deviceWidgets:
+            return PhoneFetchError.unavailable
+        case .musicControl:
+            switch status {
+            case 400: return FleetMusicError.invalid
+            case 403, 404, 405: return FleetMusicError.disabled
+            case 409: return FleetMusicError.changed
+            case 429: return FleetMusicError.busy
+            default: return FleetMusicError.unconfirmed
+            }
+        }
+    }
+}
+
 /// Stream into a bounded buffer. URLSession's data(for:) would allocate the whole
 /// response before a size check, and redirects must never forward the access key.
 private final class PhoneFetchOperation:NSObject,URLSessionDataDelegate,@unchecked Sendable {
-    private let command:Bool
+    private let kind:PhoneRequestKind
     private let maximumBytes:Int
-    init(command:Bool,maximumBytes:Int) {
-        self.command=command
+    init(kind:PhoneRequestKind,maximumBytes:Int) {
+        self.kind=kind
         self.maximumBytes=maximumBytes
         super.init()
     }
@@ -104,9 +155,8 @@ private final class PhoneFetchOperation:NSObject,URLSessionDataDelegate,@uncheck
         guard let http=response as? HTTPURLResponse else {completionHandler(.cancel);finish(.failure(PhoneFetchError.invalidResponse));return}
         guard http.statusCode==200 else {
             completionHandler(.cancel)
-            if command && [403,405].contains(http.statusCode) {finish(.failure(AgentControlError.disabled))}
-            else if command && http.statusCode==409 {finish(.failure(AgentControlError.conflict))}
-            else {finish(.failure([401,403].contains(http.statusCode) ? PhoneFetchError.unauthorized : .unavailable))};return
+            finish(.failure(kind.rejection(status: http.statusCode)))
+            return
         }
         guard response.expectedContentLength<=maximumBytes else {completionHandler(.cancel);finish(.failure(PhoneFetchError.oversized));return}
         completionHandler(.allow)

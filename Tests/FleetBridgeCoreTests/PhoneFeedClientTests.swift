@@ -60,6 +60,118 @@ final class PhoneFeedClientTests:XCTestCase {
             XCTAssertEqual(error as? PhoneFetchError,.oversized)
         }
     }
+    func testDeviceFeedReusesPairingWithIndependentPathAndErrorHandling() async throws {
+        let expected = DeviceWidgetFeed(publisherID: UUID(), generatedAt: now,
+                                        music: [DeviceWidgetMusic(hostID: "host", name: "Mac", observedAt: now, state: .ready,
+                                                                  title: "Song", artwork: Data([1, 2, 3]))],
+                                        systems: [DeviceWidgetSystem(hostID: "mac", name: "Mac", state: .ready, cpuPercent: 12)])
+        PhoneFixtureProtocol.status = 200
+        PhoneFixtureProtocol.bytes = try expected.encoded()
+        let actual = try await client().fetchDeviceWidgets(pairing())
+        XCTAssertEqual(actual, expected)
+        let request = try XCTUnwrap(PhoneFixtureProtocol.lastRequest)
+        XCTAssertEqual(request.url?.path, "/wokintosh/v1/device-widgets")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer " + String(repeating: "A", count: 43))
+        XCTAssertNil(request.url?.query)
+        for (status, expectedError) in [(401, PhoneFetchError.unauthorized), (403, .unavailable), (404, .unavailable), (302, .unavailable)] {
+            PhoneFixtureProtocol.status = status
+            do {
+                _ = try await client().fetchDeviceWidgets(pairing())
+                XCTFail("Accepted HTTP \(status)")
+            } catch {
+                XCTAssertEqual(error as? PhoneFetchError, expectedError)
+            }
+        }
+    }
+
+    func testDeviceFeedDecodesVersionOneMusicRowsWithoutTiming() throws {
+        let row: [String: Any] = ["hostID": "host", "name": "Mac", "observedAt": now.timeIntervalSinceReferenceDate,
+                                  "state": "ready", "title": "Song", "artist": "", "album": "", "isPlaying": true]
+        let envelope: [String: Any] = ["version": 1, "publisherID": UUID().uuidString, "generatedAt": now.timeIntervalSinceReferenceDate,
+                                       "music": [row], "systems": []]
+        let feed = try DeviceWidgetFeed.decode(JSONSerialization.data(withJSONObject: envelope))
+        let track = try XCTUnwrap(feed.music.first)
+        XCTAssertEqual(track.title, "Song")
+        XCTAssertNil(track.position)
+        XCTAssertNil(track.duration)
+    }
+
+    func testDeviceMusicOmitsUnavailableTimingWhilePreservingTrack() throws {
+        let cases: [(Double?, Double?, RemoteSourceState)] = [
+            (nil, 30, .ready), (3, nil, .ready), (0, 0, .ready), (-1, 30, .ready), (31, 30, .ready),
+            (.nan, 30, .ready), (1, .infinity, .ready), (1, 604801, .ready), (1, 30, .stale), (1, 30, .offline)
+        ]
+        for (position, duration, state) in cases {
+            let track = DeviceWidgetMusic(hostID: "host", name: "Mac", observedAt: now, state: state,
+                                          title: "Song", position: position, duration: duration)
+            XCTAssertEqual(track.title, "Song")
+            XCTAssertNil(track.position)
+            XCTAssertNil(track.duration)
+        }
+        let firstSample = DeviceWidgetMusic(hostID: "host", name: "Mac", observedAt: now, state: .ready,
+                                            title: "Song", position: 0, duration: 604800)
+        let existing = DeviceWidgetFeed(publisherID: UUID(), generatedAt: now, music: [firstSample])
+        let decoded = try DeviceWidgetFeed.decode(existing.encoded())
+        XCTAssertEqual(decoded.music.first?.position, 0)
+        XCTAssertEqual(decoded.music.first?.duration, 604800)
+    }
+
+    func testMusicActionUsesPrivatePostAndOnly401RevokesPairing() async throws {
+        let command = MobileMusicCommand(publisherID: UUID(), command: FleetMusicCommand(hostID: "host",
+                                         controlID: "2e6e9164-e77c-4dd5-80a6-488d021028bd", action: .pause))
+        PhoneFixtureProtocol.status = 200
+        PhoneFixtureProtocol.bytes = Data("{\"status\":\"ok\"}".utf8)
+        try await client().performMusic(command, pairing: pairing())
+        let request = try XCTUnwrap(PhoneFixtureProtocol.lastRequest)
+        XCTAssertEqual(request.url?.path, "/wokintosh/v1/music-actions")
+        XCTAssertEqual(request.httpMethod, "POST")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer " + String(repeating: "A", count: 43))
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Content-Type"), "application/json")
+        for (status, expectedError) in [(400, FleetMusicError.invalid), (403, .disabled), (404, .disabled), (409, .changed), (429, .busy), (503, .unconfirmed)] {
+            PhoneFixtureProtocol.status = status
+            do {
+                try await client().performMusic(command, pairing: pairing())
+                XCTFail("Accepted HTTP \(status)")
+            } catch {
+                XCTAssertEqual(error as? FleetMusicError, expectedError)
+            }
+        }
+        PhoneFixtureProtocol.status = 401
+        do {
+            try await client().performMusic(command, pairing: pairing())
+            XCTFail("Accepted HTTP 401")
+        } catch {
+            XCTAssertEqual(error as? PhoneFetchError, .unauthorized)
+        }
+    }
+
+    func testDeviceFeedRejectsOversizedResponsesAndUnsupportedVersion() async throws {
+        PhoneFixtureProtocol.status = 200
+        PhoneFixtureProtocol.bytes = Data(repeating: 32, count: DeviceWidgetFeed.maximumBytes + 1)
+        do {
+            _ = try await client().fetchDeviceWidgets(pairing())
+            XCTFail("Accepted oversized response")
+        } catch {
+            XCTAssertEqual(error as? PhoneFetchError, .oversized)
+        }
+        let unsupported = DeviceWidgetFeed(version: 2, publisherID: UUID(), generatedAt: now)
+        XCTAssertThrowsError(try DeviceWidgetFeed.decode(JSONEncoder().encode(unsupported))) { error in
+            XCTAssertEqual(error as? WidgetFeedError, .unsupported)
+        }
+    }
+
+    func testPublishingRejectsDuplicateOrOutOfBoundsHostIDs() throws {
+        var publishing = ServicePublishingOptions()
+        XCTAssertTrue(publishing.isValid)
+        XCTAssertNil(publishing.deviceWidgets)
+        for ids in [["repeat", "repeat"], ["bad\nvalue"], [String(repeating: "a", count: 181)], (0..<17).map(String.init)] {
+            publishing.deviceWidgets = DeviceWidgetPublishing(musicHostIDs: ids)
+            XCTAssertFalse(publishing.isValid)
+        }
+        publishing.deviceWidgets = DeviceWidgetPublishing(musicHostIDs: ["host"], systemHostIDs: ["host"])
+        XCTAssertTrue(publishing.isValid)
+    }
+
     func testNetworkFailureRetainsOriginalCacheTimeButAuthFailureClearsContent() throws {
         let directory=FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer {try? FileManager.default.removeItem(at:directory)}

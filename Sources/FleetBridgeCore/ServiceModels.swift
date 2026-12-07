@@ -22,9 +22,11 @@ public struct ServicePublishingOptions:Codable,Equatable,Sendable {
     public var enabled=false
     public var endpoint=""
     public var allowAgentControls=false
+    public var deviceWidgets: DeviceWidgetPublishing?
     public init() {}
     public var isValid:Bool {
-        endpoint.isEmpty || (try? PhonePairing(endpoint:endpoint,token:String(repeating:"A",count:43))) != nil
+        (deviceWidgets?.isValid ?? true) &&
+            (endpoint.isEmpty || (try? PhonePairing(endpoint:endpoint,token:String(repeating:"A",count:43))) != nil)
     }
 }
 

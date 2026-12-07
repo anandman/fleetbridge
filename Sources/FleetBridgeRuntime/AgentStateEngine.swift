@@ -53,6 +53,10 @@ public enum AgentControlOrigin {case mobile,local(AgentView)}
         guard expectedRevision==state.configuration.revision else {throw FleetBridgeError.conflict}
         var next=state;var config=configuration
         config.fleetViewID=state.configuration.fleetViewID;config.publishing.publisherID=state.configuration.publishing.publisherID
+        // Older clients omit device widgets from full configuration writes.
+        if config.publishing.deviceWidgets == nil {
+            config.publishing.deviceWidgets = state.configuration.publishing.deviceWidgets
+        }
         config.ensureFleetView();guard config.isValid else {throw FleetBridgeError.invalid}
         config.revision=UUID();next.configuration=config;seal(&next)
         try commit(next);epoch=UUID();versions.removeAll();applied.removeAll()
