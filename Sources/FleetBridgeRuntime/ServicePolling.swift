@@ -26,8 +26,19 @@ import FleetBridgeMacTransport
         }
     }
     public func stop()async {let current=task;task=nil;current?.cancel();await current?.value}
-    func controlNowPlaying(_ command: FleetMusicCommand, sharedOnly: Bool) async throws {
+    func controlMobileNowPlaying(_ request: MobileMusicCommand, target: String,
+                                 checkPairing: () throws -> Void) async throws {
+        try await controlNowPlaying(request.command, sharedOnly: true) { current in
+            try checkPairing()
+            try DeviceWidgetRouting.authorize(request, in: engine.state)
+            guard current == target else { throw FleetMusicError.changed }
+        }
+    }
+
+    func controlNowPlaying(_ command: FleetMusicCommand, sharedOnly: Bool,
+                           authorize: (String) throws -> Void = { _ in }) async throws {
         let key = try FleetMusicRouting.target(for: command, in: engine.state, at: Date(), sharedOnly: sharedOnly)
+        try authorize(key)
         guard controllingMusic.insert(key).inserted else { throw FleetMusicError.busy }
         defer { controllingMusic.remove(key) }
 
@@ -36,6 +47,7 @@ import FleetBridgeMacTransport
         if key == "local" {
             guard let python = await python.path() else { throw FleetMusicError.unconfirmed }
             guard try FleetMusicRouting.target(for: command, in: engine.state, at: Date(), sharedOnly: sharedOnly) == key else { throw FleetMusicError.changed }
+            try authorize(key)
             executable = python
             arguments = [collector.path, "now-playing-control", command.action.rawValue, command.controlID] + (sharedOnly ? [] : ["--local-sources"])
         } else {

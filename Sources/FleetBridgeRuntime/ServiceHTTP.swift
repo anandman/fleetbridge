@@ -8,6 +8,9 @@ public struct ServiceHTTPRequest:Sendable {
     public let path:String
     public let headers:[String:String]
     public let body:Data
+    var isMobileMusicAction: Bool {
+        method == "POST" && ["/v1/music-actions", "/wokintosh/v1/music-actions"].contains(path)
+    }
     public static func parse(_ bytes:Data,maximumBodyBytes:Int=16384)throws->Self? {
         guard let boundary=bytes.range(of:Data("\r\n\r\n".utf8)) else {
             if bytes.count>16384 {throw ServiceHTTPError(status:431,message:"Headers Too Large")};return nil
@@ -79,6 +82,9 @@ public enum ServiceInterface:Sendable {case mobile,admin}
                 if ["GET","HEAD"].contains(request.method),["/v1/widgets","/wokintosh/v1/widgets"].contains(request.path) {
                     guard engine.state.configuration.publishing.enabled else {return reply(503,"Publishing Unavailable")}
                     return reply(200,"OK",try engine.feed(at:now).encoded())
+                }
+                if ["GET", "HEAD"].contains(request.method), ["/v1/device-widgets", "/wokintosh/v1/device-widgets"].contains(request.path) {
+                    return reply(200, "OK", try DeviceWidgetRouting.feed(in: engine.state, at: now).encoded())
                 }
                 if request.method=="POST",["/v1/notifications","/wokintosh/v1/notifications"].contains(request.path) {
                     guard request.body.count <= AgentNotificationRegistration.maximumBytes else { return reply(413, "Request Too Large") }
@@ -196,19 +202,44 @@ public enum ServiceInterface:Sendable {case mobile,admin}
         guard let command=try? JSONDecoder().decode(FleetMusicCommand.self,from:request.body),command.isValid else {
             return reply(400,"Bad Request")
         }
+        return await musicResult { try await perform(command) }
+    }
+
+    func respondToMobileMusicControl(_ request: ServiceHTTPRequest, at now: Date = Date(),
+                                     perform: (MobileMusicCommand, String) async throws -> Void) async -> ServiceHTTPResult {
+        guard authorized(request) else { return reply(401, "Unauthorized") }
+        guard interface == .mobile, request.isMobileMusicAction else { return reply(404, "Not Found") }
+        guard request.body.count <= 4096 else { return reply(413, "Request Too Large") }
+        guard let command = try? JSONDecoder().decode(MobileMusicCommand.self, from: request.body), command.command.isValid else {
+            return reply(400, "Bad Request")
+        }
+        return await musicResult {
+            let state = engine.state
+            try DeviceWidgetRouting.authorize(command, in: state)
+            let target = try FleetMusicRouting.target(for: command.command, in: state, at: now, sharedOnly: true)
+            try await perform(command, target)
+        }
+    }
+
+    private func musicResult(perform: () async throws -> Void) async -> ServiceHTTPResult {
         do {
-            try await perform(command)
-            return reply(200,"OK",Data("{\"status\":\"ok\"}".utf8))
+            try await perform()
+            return reply(200, "OK", Data("{\"status\":\"ok\"}".utf8))
         } catch let error as FleetMusicError {
             switch error {
-            case .invalid:return reply(400,"Bad Request")
-            case .changed:return reply(409,"Source Changed")
-            case .disabled:return reply(403,"Playback Control Disabled")
-            case .busy:return reply(429,"Playback Busy")
-            case .unconfirmed:return reply(503,"Playback Unconfirmed")
+            case .invalid: return reply(400, "Bad Request")
+            case .changed: return reply(409, "Source Changed")
+            case .disabled: return reply(403, "Playback Control Disabled")
+            case .busy: return reply(429, "Playback Busy")
+            case .unconfirmed: return reply(503, "Playback Unconfirmed")
             }
-        } catch {return reply(503,"Playback Unconfirmed")}
+        } catch MobileMusicAccessError.unauthorized {
+            return reply(401, "Unauthorized")
+        } catch {
+            return reply(503, "Playback Unconfirmed")
+        }
     }
+
     private func reply(_ status:Int,_ message:String,_ body:Data?=nil)->ServiceHTTPResult {ServiceHTTPResult(status:status,message:message,body:body)}
     private func authorized(_ request:ServiceHTTPRequest)->Bool {
         let supplied=request.headers["authorization"] ?? ""

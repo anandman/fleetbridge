@@ -14,7 +14,7 @@ FleetBridge collects machine, agent, Now Playing, Calendar, and weather data. Fl
 
 `FleetBridgeCore` contains portable models, rendering/tracking, protocol-1 mobile contracts and clients. `FleetBridgeMacTransport` contains SSH/process/Python and explicit collector installation transport. `FleetBridgeRuntime` contains the authority, polling and HTTP service. `FleetBridgeHosting` installs and connects to the shared user service. `CollectorResources` contains the canonical Python collector. The `fleetbridge` executable is macOS-only; iOS clients depend only on Core.
 
-Clients pin an immutable FleetBridge revision or release from `https://github.com/anandman/fleetbridge.git`. Minimum iOS/iPadOS version is 17. The original 0.1.0 release retains its `CommandoreCore` product through the old repository URL redirect. FleetBridge 0.3.6 bundles collector 2.1.9. Encrypted alert previews can identify a session for Commandore. The collector provides a private, on-demand Rex pane lookup for Mac navigation. The collector also keeps goal records compact and recovers older automatic records that included background tasks. Claude background handoffs keep a single active session and suppress mirrored completions from the original terminal. The collector snapshot and mobile protocols remain version 1.
+Clients pin an immutable FleetBridge revision or release from `https://github.com/anandman/fleetbridge.git`. Minimum iOS/iPadOS version is 17. The original 0.1.0 release retains its `CommandoreCore` product through the old repository URL redirect. FleetBridge 0.3.7 bundles collector 2.1.9. Encrypted alert previews can identify a session for Commandore. The collector provides a private, on-demand Rex pane lookup for Mac navigation. The collector also keeps goal records compact and recovers older automatic records that included background tasks. Claude background handoffs keep a single active session and suppress mirrored completions from the original terminal. The collector snapshot and mobile protocols remain version 1.
 
 ## Automatic installation
 
@@ -26,7 +26,7 @@ First migration backs up legacy client inputs privately, preserves the publisher
 
 The service has two authenticated **loopback-only** listeners:
 
-- Mobile: `127.0.0.1:8787`, existing `/wokintosh/v1/widgets` and `/wokintosh/v1/agent-actions` routes, plus `/wokintosh/v1/notifications` for paired devices. Publish only over private Tailscale Serve HTTPS 9443. No Funnel. Publishing and remote bookkeeping controls are opt-in.
+- Mobile: `127.0.0.1:8787`, existing `/wokintosh/v1/widgets` and `/wokintosh/v1/agent-actions` routes, plus `/wokintosh/v1/notifications`, `/wokintosh/v1/device-widgets`, and `/wokintosh/v1/music-actions` for paired devices. Publish only over private Tailscale Serve HTTPS 9443. No Funnel. Publishing and remote bookkeeping controls are opt-in.
 - Local administration: an ephemeral loopback port and a separate random credential in private `data/service.json`. The phone key cannot read administration/state/configuration or install collectors. Never expose this port through Serve.
 
 Existing Tailscale configuration and pairing continue to work after migration. Credentials stay in Keychain. Bootstrap, registry, cache and state files are private; do not share them or commit them. The CLI `status` output omits credentials. Feed 1 MiB/action 16 KiB/admin-request 1 MiB limits and stale/idempotent action checks are enforced. State commits finish before successful acknowledgement. A disconnected source retains its original observation time and is reported offline.
@@ -46,6 +46,10 @@ wokintosh-agent now-playing --hub example-hub --host-id SOURCE_ID --action pause
 ```
 
 Available actions are `play`, `pause`, `next`, and `previous`. A source can enable metadata sharing on its own. It handles each requested action only while controls remain enabled and the selected source is current. The hub uses its local administration interface for these desktop requests. Linux reaches it through the existing trusted SSH login. No pairing or administration key needs to be copied to Linux. Native source settings stay on the source account and outside setup exports.
+
+## Commandore Now Playing and System widgets
+
+On the hub, select the sources in Wokintosh **Settings → iPhone & iPad**. The existing private pairing serves only the chosen Now Playing and System hosts. To permit playback from a paired device, enable it both on the source and in the hub’s publishing settings. System readings include CPU, memory, disk space and their observation time. Calendar and Weather stay in the desktop dashboard.
 
 ## Calendar and weather
 
