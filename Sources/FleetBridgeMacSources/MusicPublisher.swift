@@ -210,8 +210,21 @@ final class MusicPublisher {
             return nil
         }
         guard status == .ok, request.action == .play || request.action == .pause else { return (status, nil) }
-        let observation = await readAndPublish(startup: startup, verifying: request, revision: settings.revision)
-        return (status, request.includeObservation == true ? observation.reading : nil)
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: .seconds(1))
+        repeat {
+            let observation = await readAndPublish(startup: startup, verifying: request, revision: settings.revision)
+            guard request.includeObservation == true else { break }
+            if let reading = observation.reading { return (status, reading) }
+
+            // Apple Music can acknowledge Pause before its player state changes.
+            guard clock.now < deadline, request.isValid(id: claim.id, now: Date()),
+                  let latest = try? files.settingsSnapshot(), latest.revision == settings.revision,
+                  latest.settings.permits(request) else { break }
+            let nextRead = min(deadline, clock.now.advanced(by: .milliseconds(125)))
+            do { try await clock.sleep(until: nextRead) } catch { break }
+        } while clock.now < deadline && request.isValid(id: claim.id, now: Date())
+        return (status, nil)
     }
 }
 

@@ -81,7 +81,7 @@ final class MusicMailboxTests: XCTestCase {
     func testPausePublishesThePlayerPositionBeforeAcknowledging() async throws {
         let files = try makeFiles()
         try files.save(.init(enabled: true, allowControls: true))
-        let source = RecordingMusic()
+        let source = RecordingMusic(playingReadbacksAfterPause: 2)
         let publisher = MusicPublisher(files: files, source: source)
         await publisher.refresh(startup: .atLogin)
         let capability = try XCTUnwrap(publishedMusic(in: files)["controlID"] as? String)
@@ -95,6 +95,8 @@ final class MusicMailboxTests: XCTestCase {
         let published = try publishedMusic(in: files)
         XCTAssertEqual(published["isPlaying"] as? Bool, false)
         XCTAssertEqual(published["position"] as? Double, 27.5)
+        let actions = await source.actions
+        XCTAssertEqual(actions, [.pause])
     }
 
     @MainActor
@@ -274,11 +276,20 @@ final class MusicMailboxTests: XCTestCase {
 private actor RecordingMusic: MusicReading {
     var actions: [MusicAction] = []
     private var beforeAction: (@Sendable () -> Void)?
+    private var playingReadbacksAfterPause: Int
+
+    init(playingReadbacksAfterPause: Int = 0) {
+        self.playingReadbacksAfterPause = playingReadbacksAfterPause
+    }
 
     func beforeAction(_ block: @escaping @Sendable () -> Void) { beforeAction = block }
 
     func read() -> MusicReadingResult {
-        let info = NowPlayingInfo(title: "Playing now", artist: "Test artist", album: "Test album", isPlaying: actions.last != .pause, position: actions.last == .pause ? 27.5 : 22, duration: 80, status: "Playing")
+        let playing = actions.last != .pause || playingReadbacksAfterPause > 0
+        if actions.last == .pause, playingReadbacksAfterPause > 0 { playingReadbacksAfterPause -= 1 }
+        let info = NowPlayingInfo(title: "Playing now", artist: "Test artist", album: "Test album",
+                                  isPlaying: playing, position: playing ? 22 : 27.5, duration: 80,
+                                  status: playing ? "Playing" : "Paused")
         return .ready(info, identity: .init(persistentID: "test", info: info), artwork: nil)
     }
 
