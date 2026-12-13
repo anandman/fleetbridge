@@ -27,7 +27,7 @@ import FleetBridgeMacTransport
     }
     public func stop()async {let current=task;task=nil;current?.cancel();await current?.value}
     func controlMobileNowPlaying(_ request: MobileMusicCommand, target: String,
-                                 checkPairing: () throws -> Void) async throws {
+                                 checkPairing: () throws -> Void) async throws -> Bool {
         try await controlNowPlaying(request.command, sharedOnly: true) { current in
             try checkPairing()
             try DeviceWidgetRouting.authorize(request, in: engine.state)
@@ -36,7 +36,7 @@ import FleetBridgeMacTransport
     }
 
     func controlNowPlaying(_ command: FleetMusicCommand, sharedOnly: Bool,
-                           authorize: (String) throws -> Void = { _ in }) async throws {
+                           authorize: (String) throws -> Void = { _ in }) async throws -> Bool {
         let key = try FleetMusicRouting.target(for: command, in: engine.state, at: Date(), sharedOnly: sharedOnly)
         try authorize(key)
         guard controllingMusic.insert(key).inserted else { throw FleetMusicError.busy }
@@ -58,15 +58,37 @@ import FleetBridgeMacTransport
             executable = "/usr/bin/ssh"
             arguments = remote
         }
+        let result: [String: String]
         do {
-            let confirmed = try await Task.detached(priority: .userInitiated) {
+            result = try await Task.detached(priority: .userInitiated) {
                 let data = try CommandRunner.run(executable, arguments: arguments, timeout: 11, maxBytes: 4096)
-                let result = try JSONDecoder().decode([String: String].self, from: data)
-                return result["status"] == "ok"
+                return try JSONDecoder().decode([String: String].self, from: data)
             }.value
-            guard confirmed else { throw FleetMusicError.unconfirmed }
         } catch { throw FleetMusicError.unconfirmed }
+        guard result["status"] == "ok" else { throw FleetMusicError.unconfirmed }
+        try authorize(key)
+        guard let value = result["music"], let reading = Self.decodeReadback(value),
+              reading.available, reading.isValid, !reading.title.isEmpty,
+              FleetMusicCommand.validControlID(reading.controlID),
+              (-30...NativeSourcePresentation.freshnessInterval).contains(Date().timeIntervalSince(reading.updatedAt))
+              else { return false }
+        switch command.action {
+        case .play where reading.isPlaying, .pause where !reading.isPlaying:
+            return try engine.recordPlayback(reading, hostID: command.hostID, key: key)
+        default: return false
+        }
     }
+
+    private static func decodeReadback(_ value: String) -> SharedMusic? {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .custom { decoder in
+            let time = try decoder.singleValueContainer().decode(String.self)
+            if let date = try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(time) { return date }
+            return try Date.ISO8601FormatStyle().parse(time)
+        }
+        return try? decoder.decode(SharedMusic.self, from: Data(value.utf8))
+    }
+
     private func poll()async {
         var feeds=engine.state.feeds
         var requests:[Request]=[]

@@ -16,7 +16,36 @@ public enum AgentControlOrigin {case mobile,local(AgentView)}
     public init(state:FleetBridgeState=FleetBridgeState(),persist:@escaping(FleetBridgeState)throws->Void={_ in}) {
         var state=state;state.configuration.ensureFleetView();self.state=state;self.persist=persist
     }
-    public func ingest(_ feeds:[String:FeedStatus],at now:Date=Date())throws {
+    func recordPlayback(_ reading: SharedMusic, hostID: String, key: String) throws -> Bool {
+        guard var feed = FleetMusicRouting.feeds(in: state)[key],
+              feed.snapshot?.host.id == hostID, var publication = feed.snapshot?.sharedSources,
+              let previous = publication.music, reading.updatedAt > previous.updatedAt else { return false }
+        var music = reading
+        if previous.controlID == reading.controlID {
+            music.artworkBase64 = previous.artworkBase64
+        }
+        publication.replaceMusic(music, generatedAt: music.updatedAt)
+        feed.snapshot?.sharedSources = publication
+        var next = state
+        next.feeds[key] = feed
+        try commit(next)
+        return true
+    }
+
+    public func ingest(_ collected:[String:FeedStatus],at now:Date=Date())throws {
+        var feeds = collected
+        for (key, incoming) in collected {
+            guard incoming.connected, var publication = incoming.snapshot?.sharedSources,
+                  let oldReading = publication.music, oldReading.available,
+                  let previous = state.feeds[key]?.snapshot, previous.host.id == incoming.snapshot?.host.id,
+                  let latest = previous.sharedSources?.music, latest.available,
+                  latest.updatedAt > oldReading.updatedAt else { continue }
+            // A poll already in flight can finish after a playback command.
+            var music = latest
+            if oldReading.controlID == nil { music.controlID = nil }
+            publication.replaceMusic(music, generatedAt: latest.updatedAt)
+            feeds[key]?.snapshot?.sharedSources = publication
+        }
         var next=state;next.feeds=feeds
         let raw=FleetBridgeSnapshot(state:next,epoch:epoch).sourceRows(at:now)
         let complete=Set(feeds.values.filter{$0.connected && ($0.snapshot?.errors?.isEmpty ?? true)}.compactMap{$0.snapshot?.host.id})
@@ -137,5 +166,13 @@ public enum AgentControlOrigin {case mobile,local(AgentView)}
     private func invalidate(_ id:String) {
         if versions.count>=2048 {epoch=UUID();versions.removeAll();applied.removeAll()}
         versions[id]=UUID()
+    }
+}
+
+private extension SharedSourcesSnapshot {
+    mutating func replaceMusic(_ reading: SharedMusic, generatedAt date: Date) {
+        if calendar != nil, calendarGeneratedAt == nil { calendarGeneratedAt = generatedAt }
+        music = reading
+        generatedAt = max(generatedAt, date)
     }
 }

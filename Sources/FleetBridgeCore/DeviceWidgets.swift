@@ -177,9 +177,11 @@ public struct DeviceWidgetDrive: Codable, Equatable, Sendable {
 public struct MobileMusicCommand: Codable, Equatable, Sendable {
     public let publisherID: UUID
     public let command: FleetMusicCommand
+    public let includeObservation: Bool?
 
-    public init(publisherID: UUID, command: FleetMusicCommand) {
+    public init(publisherID: UUID, command: FleetMusicCommand, includeObservation: Bool? = nil) {
         self.publisherID = publisherID
         self.command = command
+        self.includeObservation = includeObservation
     }
 }

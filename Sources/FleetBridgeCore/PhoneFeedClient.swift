@@ -54,16 +54,21 @@ public final class PhoneFeedClient:@unchecked Sendable {
         return try DeviceWidgetFeed.decode(await send(request, kind: .deviceWidgets, maximumBytes: DeviceWidgetFeed.maximumBytes))
     }
 
-    public func performMusic(_ command: MobileMusicCommand, pairing: PhonePairing) async throws {
+    @discardableResult
+    public func performMusic(_ command: MobileMusicCommand, pairing: PhonePairing) async throws -> DeviceWidgetFeed? {
         guard command.command.isValid else { throw FleetMusicError.invalid }
         var request = deviceRequest("music-actions", pairing: pairing)
         request.httpMethod = "POST"
-        request.httpBody = try JSONEncoder().encode(command)
+        let optedIn = MobileMusicCommand(publisherID: command.publisherID, command: command.command, includeObservation: true)
+        request.httpBody = try JSONEncoder().encode(optedIn)
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        let data = try await send(request, kind: .musicControl, maximumBytes: 4096)
-        guard let receipt = try? JSONDecoder().decode([String: String].self, from: data), receipt["status"] == "ok" else {
-            throw FleetMusicError.unconfirmed
+        let data = try await send(request, kind: .musicControl, maximumBytes: DeviceWidgetFeed.maximumBytes)
+        if let receipt = try? JSONDecoder().decode([String: String].self, from: data), receipt["status"] == "ok" {
+            return nil
         }
+        guard let feed = try? DeviceWidgetFeed.decode(data), feed.publisherID == command.publisherID, feed.systems.isEmpty,
+              feed.music.map(\.hostID) == [command.command.hostID] else { throw FleetMusicError.unconfirmed }
+        return feed
     }
 
     private func deviceRequest(_ path: String, pairing: PhonePairing) -> URLRequest {

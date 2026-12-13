@@ -30,7 +30,7 @@ from datetime import datetime, timezone, timedelta
 from contextlib import contextmanager
 from urllib.parse import urlsplit, parse_qsl, quote, unquote
 
-COLLECTOR_VERSION = '2.1.9'
+COLLECTOR_VERSION = '2.1.10'
 MAX_COLLECTOR_BYTES = 1024 * 1024
 
 MAX_LOG_BYTES = 2 * 1024 * 1024
@@ -3004,41 +3004,53 @@ def remove_source_file(directory, name):
 
 def now_playing_control(home, action, target, local_sources=False):
     if action not in NOW_PLAYING_ACTIONS or not now_playing_uuid(target):
-        return 'denied'
+        return {'status': 'denied'}
     try:
         with open_music_sources(home) as directory:
             def control_allowed():
                 settings = read_music_settings(directory)
                 return settings['enabled'] if local_sources else settings['allowControls']
             if not control_allowed():
-                return 'denied'
+                return {'status': 'denied'}
             snapshot = read_current_music(directory, datetime.now(timezone.utc), allow_controls=True, local_sources=local_sources)
             if not snapshot or snapshot.get('music', {}).get('controlID') != target:
-                return 'unavailable'
+                return {'status': 'unavailable'}
             identity = str(uuid.uuid4())
             request, response = identity + '.request', identity + '.response'
             deadline = time.monotonic() + NOW_PLAYING_CONTROL_TIMEOUT
             try:
                 provider_atomic_json(directory, request, {
-                    'version': 1, 'id': identity, 'target': target, 'action': action,
+                    'version': 1, 'id': identity, 'target': target, 'action': action, 'includeObservation': True,
                     'expiresAt': time.time() + NOW_PLAYING_CONTROL_TIMEOUT,
                     **({'local': True} if local_sources else {}),
                 })
                 while (remaining := deadline - time.monotonic()) > 0:
                     if not control_allowed():
-                        return 'denied'
-                    value = private_source_json(response, 4096, directory)
+                        return {'status': 'denied'}
+                    value = private_source_json(response, 16 * 1024, directory)
                     if source_version_one(value) and value.get('id') == identity and value.get('status') in NOW_PLAYING_RESPONSES:
-                        return value['status']
+                        result = {'status': value['status']}
+                        if value['status'] != 'ok' or not control_allowed():
+                            return result if value['status'] != 'ok' else {'status': 'denied'}
+                        reading = value.get('music')
+                        if isinstance(reading, dict) and (observed_at := shared_source_date(reading.get('updatedAt'))):
+                            observed = shared_music(reading, observed_at, datetime.now(timezone.utc), allow_controls=True)
+                            if observed:
+                                observed.pop('artworkBase64', None)
+                                # Older hubs decode an all-string reply with a 4096-byte bound.
+                                result['music'] = json.dumps(observed, separators=(',', ':'), ensure_ascii=False)
+                                if len(json.dumps(result, ensure_ascii=False).encode('utf-8')) + 1 > 4096:
+                                    result.pop('music')
+                        return result
                     time.sleep(min(0.05, remaining))
             finally:
                 remove_source_file(directory, request)
                 remove_source_file(directory, response)
     except FileNotFoundError:
-        return 'denied'
+        return {'status': 'denied'}
     except OSError:
-        return 'unavailable'
-    return 'unavailable'
+        return {'status': 'unavailable'}
+    return {'status': 'unavailable'}
 
 
 def mpris_bus_address():
@@ -3188,42 +3200,54 @@ class LinuxNowPlayingSource:
             sample_start = time.monotonic()
             if not requests and sample_start < self.next_sample and settings == self.last_settings:
                 return True
-            self.next_sample = sample_start + 2
-            self.last_settings = settings
-            address, players = mpris_players(sample_start + 1.5)
-            updated = stamp(datetime.now(timezone.utc).replace(microsecond=0))
-            status = 'No MPRIS player is available' if address else 'MPRIS session bus is unavailable'
-            music = {
-                'available': False, 'updatedAt': updated, 'status': status,
-                'title': '', 'artist': '', 'album': '', 'isPlaying': False, 'position': 0, 'duration': 0,
-            }
-            capabilities = {}
-            selected = track = None
-            if players:
-                selected, capabilities, playback, metadata = min(players, key=lambda player: (
-                    ('Playing', 'Paused', 'Stopped').index(player[2]), player[0] != self.player, player[0][2]))
-                music = mpris_music(capabilities, playback, metadata, updated)
-                track_id = mpris_text(mpris_signal(metadata, 'mpris:trackid', 'o'))
-                track = (track_id, music['title'], music['artist'], music['album'], music['duration'])
-            # Recheck consent after D-Bus observation and before publication.
-            settings = read_music_settings(directory)
-            if not settings['enabled']:
-                self.player = self.track = self.target = None
-                remove_source_file(directory, 'music.json')
+            sample = self.sample(directory, settings, sample_start)
+            if sample is None:
                 return False
-            if settings['allowControls'] and mpris_signal(capabilities, 'CanControl', 'b') is True:
-                if self.target is None or (self.player, self.track) != (selected, track):
-                    self.target = str(uuid.uuid4())
-                music['controlID'] = self.target
-            else:
-                self.target = None
-            self.player, self.track = selected, track
-            provider_atomic_json(directory, 'music.json', {
-                'version': 1, 'generatedAt': updated, 'music': music, 'musicStartup': self.startup,
-            })
+            _, capabilities = sample
             for identity in requests:
                 self.handle_request(directory, identity, capabilities)
             return True
+
+    def sample(self, directory, settings, sample_start, player=None):
+        self.next_sample = sample_start + 2
+        self.last_settings = settings
+        address, players = mpris_players(sample_start + 1.5)
+        if player is not None:
+            players = [candidate for candidate in players if candidate[0] == player]
+            if not players:
+                self.next_sample = 0
+                return None
+        updated = stamp(datetime.now(timezone.utc))
+        status = 'No MPRIS player is available' if address else 'MPRIS session bus is unavailable'
+        music = {
+            'available': False, 'updatedAt': updated, 'status': status,
+            'title': '', 'artist': '', 'album': '', 'isPlaying': False, 'position': 0, 'duration': 0,
+        }
+        capabilities = {}
+        selected = track = None
+        if players:
+            selected, capabilities, playback, metadata = min(players, key=lambda candidate: (
+                ('Playing', 'Paused', 'Stopped').index(candidate[2]), candidate[0] != self.player, candidate[0][2]))
+            music = mpris_music(capabilities, playback, metadata, updated)
+            track_id = mpris_text(mpris_signal(metadata, 'mpris:trackid', 'o'))
+            track = (track_id, music['title'], music['artist'], music['album'], music['duration'])
+        # Recheck consent after D-Bus observation and before publication.
+        settings = read_music_settings(directory)
+        if not settings['enabled']:
+            self.player = self.track = self.target = None
+            remove_source_file(directory, 'music.json')
+            return None
+        if settings['allowControls'] and mpris_signal(capabilities, 'CanControl', 'b') is True:
+            if self.target is None or (self.player, self.track) != (selected, track):
+                self.target = str(uuid.uuid4())
+            music['controlID'] = self.target
+        else:
+            self.target = None
+        self.player, self.track = selected, track
+        provider_atomic_json(directory, 'music.json', {
+            'version': 1, 'generatedAt': updated, 'music': music, 'musicStartup': self.startup,
+        })
+        return music, capabilities
 
     def handle_request(self, directory, identity, capabilities):
         processing = identity + '.processing'
@@ -3236,7 +3260,16 @@ class LinuxNowPlayingSource:
             status = self.perform_control(directory, identity, request, capabilities)
         finally:
             remove_source_file(directory, processing)
-        provider_atomic_json(directory, identity + '.response', {'version': 1, 'id': identity, 'status': status})
+        response = {'version': 1, 'id': identity, 'status': status}
+        if status == 'ok' and request['action'] in ('play', 'pause'):
+            settings = read_music_settings(directory)
+            if settings['enabled'] and settings['allowControls']:
+                sample = self.sample(directory, settings, time.monotonic(), player=self.player)
+                if sample and request.get('includeObservation') is True:
+                    music, _ = sample
+                    if music.get('controlID') and music['isPlaying'] == (request['action'] == 'play'):
+                        response['music'] = music
+        provider_atomic_json(directory, identity + '.response', response)
 
     def perform_control(self, directory, identity, request, capabilities):
         if not source_version_one(request) or request.get('id') != identity:
@@ -4286,9 +4319,9 @@ def main(argv=None):
         except (OSError, ValueError) as error:
             parser.error(str(error))
     elif args.command == 'now-playing-control':
-        status = now_playing_control(args.home, args.action, args.control_id, local_sources=args.local_sources)
-        print(json.dumps({'status': status}))
-        return 0 if status == 'ok' else 1
+        result = now_playing_control(args.home, args.action, args.control_id, local_sources=args.local_sources)
+        print(json.dumps(result, ensure_ascii=False))
+        return 0 if result['status'] == 'ok' else 1
     elif args.command == 'now-playing-source':
         try:
             status = manage_now_playing(args.home, args.operation, getattr(args, 'allow_controls', False),

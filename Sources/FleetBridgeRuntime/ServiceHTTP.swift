@@ -202,11 +202,14 @@ public enum ServiceInterface:Sendable {case mobile,admin}
         guard let command=try? JSONDecoder().decode(FleetMusicCommand.self,from:request.body),command.isValid else {
             return reply(400,"Bad Request")
         }
-        return await musicResult { try await perform(command) }
+        return await musicResult {
+            try await perform(command)
+            return nil
+        }
     }
 
     func respondToMobileMusicControl(_ request: ServiceHTTPRequest, at now: Date = Date(),
-                                     perform: (MobileMusicCommand, String) async throws -> Void) async -> ServiceHTTPResult {
+                                     perform: (MobileMusicCommand, String) async throws -> Bool) async -> ServiceHTTPResult {
         guard authorized(request) else { return reply(401, "Unauthorized") }
         guard interface == .mobile, request.isMobileMusicAction else { return reply(404, "Not Found") }
         guard request.body.count <= 4096 else { return reply(413, "Request Too Large") }
@@ -217,13 +220,18 @@ public enum ServiceInterface:Sendable {case mobile,admin}
             let state = engine.state
             try DeviceWidgetRouting.authorize(command, in: state)
             let target = try FleetMusicRouting.target(for: command.command, in: state, at: now, sharedOnly: true)
-            try await perform(command, target)
+            let hasObservation = try await perform(command, target)
+            try DeviceWidgetRouting.authorize(command, in: engine.state)
+            guard command.includeObservation == true, hasObservation else { return nil }
+            let feed = try DeviceWidgetRouting.feed(in: engine.state, at: Date())
+            guard let updated = feed.music.first(where: { $0.hostID == command.command.hostID }) else { return nil }
+            return DeviceWidgetFeed(publisherID: feed.publisherID, generatedAt: feed.generatedAt, music: [updated])
         }
     }
 
-    private func musicResult(perform: () async throws -> Void) async -> ServiceHTTPResult {
+    private func musicResult(perform: () async throws -> DeviceWidgetFeed?) async -> ServiceHTTPResult {
         do {
-            try await perform()
+            if let feed = try await perform() { return reply(200, "OK", try feed.encoded()) }
             return reply(200, "OK", Data("{\"status\":\"ok\"}".utf8))
         } catch let error as FleetMusicError {
             switch error {
