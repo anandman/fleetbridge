@@ -31,6 +31,19 @@ public enum RemoteCommand {
                                   arguments: ["now-playing-control", command.action.rawValue, command.controlID])
     }
 
+    public static func rexTabLookup(provider: String, sessionID: String, hostID: String) -> [String]? {
+        guard ["claude", "codex", "antigravity", "opencode"].contains(provider),
+              let session = UUID(uuidString: sessionID), let host = UUID(uuidString: hostID) else { return nil }
+        return ["rex-target", "--provider", provider, "--session-id", session.uuidString.lowercased(),
+                "--tab-on-host", host.uuidString.lowercased()]
+    }
+
+    public static func rexTabArguments(destination: String, collectorPath: String, provider: String,
+                                       sessionID: String, hostID: String) -> [String]? {
+        guard let lookup = rexTabLookup(provider: provider, sessionID: sessionID, hostID: hostID) else { return nil }
+        return collectorArguments(destination: destination, collectorPath: collectorPath, arguments: lookup)
+    }
+
     private static func collectorArguments(destination: String, collectorPath: String, arguments: [String]) -> [String]? {
         guard isValidDestination(destination), isValidCollectorPath(collectorPath) else { return nil }
         let path = collectorPath.hasPrefix("~/") ? "\"$HOME\"/" + shellQuote(String(collectorPath.dropFirst(2))) : shellQuote(collectorPath)

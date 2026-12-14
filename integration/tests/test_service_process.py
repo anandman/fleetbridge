@@ -150,6 +150,28 @@ print(json.dumps({'schemaVersion':1,'host':{'id':'machine','name':'Fixture Mac',
                   "another collection after client exit")
         self.assertIsNone(self.process.poll())
 
+    def test_mobile_rex_route_is_scoped_and_calls_the_matched_collector(self):
+        host = "12345678-1234-4234-8234-123456789001"
+        session = "12345678-1234-4234-8234-123456789002"
+        window = "window:12345678-1234-4234-8234-123456789003"
+        fixture = self.collector.read_text().replace("'id':'machine'", f"'id':'{host}'")
+        fixture = fixture.replace("'id':'fixture'", f"'id':'{session}'")
+        lookup = f"""if sys.argv[1:] == ['rex-target','--provider','codex','--session-id','{session}','--tab-on-host','{host}']:
+    print(json.dumps({{'windowID': '{window}'}}))
+    sys.exit(0)
+"""
+        self.collector.write_text(fixture.replace("root=pathlib.Path(__file__).parent", "root=pathlib.Path(__file__).parent\n" + lookup))
+        self.start()
+        _, feed = self.feed()
+        view = feed["widgets"][0]
+        route = {"publisherID": feed["publisherID"], "widgetID": view["id"],
+                 "rowID": f"36:{host}5:codex36:{session}"}
+        path, port = "/wokintosh/v1/rex-tab", self.registry["mobilePort"]
+        self.assertNotIn(window, json.dumps(feed))
+        self.assertEqual(self.request(port, path, "B" * 43, route)[0], 401)
+        self.assertEqual(self.request(port, path, self.mobile, dict(route, rowID="other")), (200, None))
+        self.assertEqual(self.request(port, path, self.mobile, route), (200, {"windowID": window}))
+
     def test_restart_preserves_view_and_review_receipt(self):
         self.start()
         before = self.feed()[1]

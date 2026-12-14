@@ -2,7 +2,7 @@ import Foundation
 
 /// Widget links carry identities only. External URLs must come from the validated
 /// cache, never a query parameter in an incoming URL.
-public struct PhoneRoute:Equatable,Sendable {
+public struct PhoneRoute:Codable,Equatable,Sendable {
     public let publisherID:UUID
     public let widgetID:UUID
     public let rowID:String
@@ -24,10 +24,27 @@ public struct PhoneRoute:Equatable,Sendable {
               row.rangeOfCharacter(from:.controlCharacters)==nil else {return nil}
         self.init(publisherID:publisher,widgetID:widget,rowID:row)
     }
+    public var isValid: Bool {
+        !rowID.isEmpty && rowID.utf8.count <= 4096 && rowID.rangeOfCharacter(from: .controlCharacters) == nil
+    }
+
     public func resolve(in feed:PublishedWidgetFeed)->PublishedAgentRow? {
         guard feed.publisherID==publisherID else {return nil}
         guard let agents=feed.widgets.first(where:{$0.id==widgetID})?.agents else {return nil}
         return (agents.rows+(agents.earlierRows ?? [])).first(where:{$0.id==rowID})
+    }
+}
+
+/// The publisher returns an identifier, never an arbitrary external URL.
+public struct RexTabLink: Codable, Equatable, Sendable {
+    public let windowID: String
+    public init(windowID: String) { self.windowID = windowID }
+
+    public var url: URL? {
+        guard windowID.hasPrefix("window:"),
+              windowID.utf8.count == 43,
+              UUID(uuidString: String(windowID.dropFirst("window:".count))) != nil else { return nil }
+        return URL(string: "rex://tab/" + windowID)
     }
 }
 

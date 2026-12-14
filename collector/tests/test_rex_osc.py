@@ -49,6 +49,8 @@ class RexTests(unittest.TestCase):
         self.available = True
         self.proc = ('100', DOMAIN)
         self.block = BLOCK
+        self.window = 'window:12345678-1234-4234-8234-123456789007'
+        self.other_pane = None
         self.addCleanup(patch.stopall)
 
     def start_fixture(self):
@@ -63,9 +65,14 @@ class RexTests(unittest.TestCase):
         if command == ['ls', '--json']:
             return {'sessions': [{'session_id': SID}]}
         if command == ['block', 'ls', '-s', SID, '--json']:
-            return {'blocks': [{'block_id': self.block, 'creator_name': 'com.superlogical.terminal'}]}
+            panes = [{'block_id': self.block, 'window_id': self.window, 'creator_name': 'com.superlogical.terminal'}]
+            if self.other_pane:
+                panes.append(self.other_pane)
+            return {'blocks': panes}
         if command == ['block', 'call', '-b', BLOCK, 'program_status']:
             return {'records': self.records}
+        if self.other_pane and command == ['block', 'call', '-b', self.other_pane['block_id'], 'program_status']:
+            return {'records': []}
         if command == ['block', 'call', '-b', BLOCK, 'process']:
             return {'foreground': {'pid': self.foreground, 'user_id': os.getuid()}, 'ancestors': []}
         self.fail(f'unexpected Rex call: {command}')
@@ -99,6 +106,19 @@ class RexTests(unittest.TestCase):
         self.assertIsNone(agent.make_snapshot(self.home, self.state, NOW, rex_lookup=('claude', OTHER)))
         self.foreground = PID + 1
         self.assertIsNone(agent.make_snapshot(self.home, self.state, NOW, rex_lookup=('claude', CLAUDE)))
+
+    def test_mobile_tab_requires_the_published_host_and_one_pane(self):
+        self.hook('claude', CLAUDE)
+        self.claude_registry(CLAUDE)
+        self.records = [status('working')]
+        self.start_fixture()
+        (self.state / 'host-id').write_text(OTHER)
+        args = (self.home, self.state, NOW, 'claude', CLAUDE)
+        self.assertIsNone(agent.mobile_rex_tab(*args, CODEX))
+        self.assertEqual(agent.mobile_rex_tab(*args, OTHER), self.window)
+        self.other_pane = {'block_id': 'block:12345678-1234-4234-8234-123456789008',
+                           'window_id': self.window, 'creator_name': 'com.superlogical.terminal'}
+        self.assertIsNone(agent.mobile_rex_tab(*args, OTHER))
 
     def test_terminal_work_from_the_just_finished_turn_cannot_hide_monitoring(self):
         self.hook('claude', CLAUDE, seconds=-5,

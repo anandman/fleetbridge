@@ -61,6 +61,10 @@ Add or edit a Weather widget in Wokintosh to choose a location and units. FleetB
 
 On iOS and iPadOS 26 or later, a paired device can opt in to automatic Home Screen widget refresh. FleetBridge uses the existing APNs configuration to send a content-changed signal for Agent list changes, track or playback changes, and System health or pressure changes. It groups changes per device. The signal contains only an invalidation. Agent, music, and machine readings are fetched over the private tailnet feed. WidgetKit continues to schedule timeline refreshes and decides when to deliver signals.
 
+## Opening mobile sessions in Rex
+
+On iPhone and iPad, **Rex when available** uses an authenticated lookup for one session in a published Agent list. The source collector checks the live session association and returns a tab identifier only when the tab contains that one pane. The service leaves Rex targets out of the widget feed. The device uses its installed Rex app and existing Rex host connections. Update the source collector to 2.1.11 or later for this lookup.
+
 ## Commandore push notifications
 
 FleetBridge can send Apple Push Notification service (APNs) alerts when an agent newly needs attention or gets a new unread Done notice. Each category is off by default and opted into separately on each device, for its selected published Agent list. The first snapshot after startup or reconnection establishes a baseline. Alerts already reviewed or no longer current are dropped before sending. FleetBridge does not request delayed delivery from Apple. A device that has been away for 30 days renews its registration when Commandore next opens.

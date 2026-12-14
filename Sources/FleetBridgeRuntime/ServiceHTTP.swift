@@ -8,6 +8,9 @@ public struct ServiceHTTPRequest:Sendable {
     public let path:String
     public let headers:[String:String]
     public let body:Data
+    var isMobileRexLookup: Bool {
+        method == "POST" && ["/v1/rex-tab", "/wokintosh/v1/rex-tab"].contains(path)
+    }
     var isMobileMusicAction: Bool {
         method == "POST" && ["/v1/music-actions", "/wokintosh/v1/music-actions"].contains(path)
     }
@@ -187,6 +190,24 @@ public enum ServiceInterface:Sendable {case mobile,admin}
         } catch is DecodingError {return reply(400,"Bad Request")}
         catch {return reply(503,request.method=="POST" ? "Action Unconfirmed" : "Unavailable")}
     }
+    func respondToMobileRexLookup(_ request: ServiceHTTPRequest,
+                                  resolve: (PhoneRoute) async -> RexTabLink?) async -> ServiceHTTPResult {
+        guard authorized(request) else { return reply(401, "Unauthorized") }
+        guard interface == .mobile, request.isMobileRexLookup else { return reply(404, "Not Found") }
+        guard request.body.count <= 8192 else { return reply(413, "Request Too Large") }
+        guard let route = try? JSONDecoder().decode(PhoneRoute.self, from: request.body),
+              route.isValid else { return reply(400, "Bad Request") }
+        guard engine.state.configuration.publishing.enabled,
+              engine.state.configuration.publishing.publisherID == route.publisherID else {
+            return reply(403, "Publishing Unavailable")
+        }
+        guard let feed = try? engine.feed(), let row = route.resolve(in: feed),
+              row.freshness(at: Date()) == .current else { return reply(200, "OK", Data("null".utf8)) }
+        let target = await resolve(route)
+        guard let data = try? JSONEncoder().encode(target) else { return reply(503, "Unavailable") }
+        return reply(200, "OK", data)
+    }
+
     func respondToWeatherSearch(_ request: ServiceHTTPRequest) async -> ServiceHTTPResult {
         guard authorized(request) else { return reply(401, "Unauthorized") }
         guard interface == .admin, request.method == "POST", request.path == "/v1/weather/search" else {

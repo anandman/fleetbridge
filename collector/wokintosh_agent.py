@@ -30,7 +30,7 @@ from datetime import datetime, timezone, timedelta
 from contextlib import contextmanager
 from urllib.parse import urlsplit, parse_qsl, quote, unquote
 
-COLLECTOR_VERSION = '2.1.10'
+COLLECTOR_VERSION = '2.1.11'
 MAX_COLLECTOR_BYTES = 1024 * 1024
 
 MAX_LOG_BYTES = 2 * 1024 * 1024
@@ -1441,6 +1441,41 @@ def session_open_urls(session):
             target = {'primary': 'claude://code/' + bridge, 'fallback': 'https://claude.ai/code/' + bridge}
             return {'macOS': dict(target), 'iOS': dict(target)}
     return None
+
+
+def mobile_rex_tab(home, state_dir, now, provider, identity, expected_host):
+    # A tab URL has no pane selector. Only return an exact, unambiguous target.
+    def matches_host():
+        saved_host = bounded_text(state_dir / 'host-id', 80)
+        return saved_host is not None and canonical_thread_id(saved_host.strip()) == expected_host
+
+    if not identity or not canonical_thread_id(expected_host) or not matches_host():
+        return None
+    target = make_snapshot(home, state_dir, now, rex_lookup=(provider, identity))
+    if not target:
+        return None
+    deadline = time.monotonic() + 1.0
+    listing = rex_json(['block', 'ls', '-s', target['sessionID'], '--json'], deadline) or {}
+    blocks = listing.get('blocks')
+    if not isinstance(blocks, list) or not 0 < len(blocks) <= 48:
+        return None
+    panes = [pane for pane in blocks if isinstance(pane, dict)]
+    if len(panes) != len(blocks):
+        return None
+    matches = [pane for pane in panes if pane.get('block_id') == target['blockID']]
+    if len(matches) != 1:
+        return None
+    window = rex_object_id(matches[0].get('window_id'), 'window')
+    if not window or any(not rex_object_id(pane.get('window_id'), 'window') for pane in panes):
+        return None
+    if sum(pane.get('window_id') == window for pane in panes) != 1:
+        return None
+    process = rex_json(['block', 'call', '-b', target['blockID'], 'process'], deadline) or {}
+    foreground = process.get('foreground') or {}
+    if (not isinstance(foreground, dict) or foreground.get('pid') != target['foregroundPID'] or
+            foreground.get('user_id') != os.getuid() or not matches_host()):
+        return None
+    return window
 
 
 def records(path):
@@ -4272,6 +4307,7 @@ def main(argv=None):
     rex_target = sub.add_parser('rex-target', help='Look up one verified live pane for local navigation')
     rex_target.add_argument('--provider', choices=tuple(REX_APPS.values()), required=True)
     rex_target.add_argument('--session-id', required=True)
+    rex_target.add_argument('--tab-on-host', help='Return only a verified single-pane tab on this collector host')
     hook = sub.add_parser('hook', help='Observe a lifecycle hook from stdin; always return neutral JSON')
     hook.add_argument('--provider', choices=PROVIDERS, required=True)
     hook.add_argument('--event', choices=ANTIGRAVITY_EVENTS, help='Antigravity event name supplied by the installed observer')
@@ -4312,7 +4348,11 @@ def main(argv=None):
         print(json.dumps(make_snapshot(args.home, state_dir, now, args.host_name, diagnostics=args.diagnostics, local_sources=args.local_sources), separators=(',', ':')))
     elif args.command == 'rex-target':
         identity = canonical_thread_id(args.session_id)
-        print(json.dumps(make_snapshot(args.home, state_dir, now, rex_lookup=(args.provider, identity)) if identity else None))
+        if args.tab_on_host is not None:
+            window = mobile_rex_tab(args.home, state_dir, now, args.provider, identity, args.tab_on_host)
+            print(json.dumps({'windowID': window} if window else None))
+        else:
+            print(json.dumps(make_snapshot(args.home, state_dir, now, rex_lookup=(args.provider, identity)) if identity else None))
     elif args.command == 'refresh-observer':
         try:
             print(json.dumps(refresh_managed_observer(args.home)))

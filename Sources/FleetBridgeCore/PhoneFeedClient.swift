@@ -60,6 +60,18 @@ public final class PhoneFeedClient:@unchecked Sendable {
         return try JSONDecoder().decode(WidgetRefreshReceipt.self, from: data)
     }
 
+    public func rexTab(for route: PhoneRoute, pairing: PhonePairing) async throws -> RexTabLink? {
+        guard route.isValid else { return nil }
+        var request = deviceRequest("rex-tab", pairing: pairing)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 5
+        request.httpBody = try JSONEncoder().encode(route)
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let data = try await send(request, kind: .deviceWidgets, maximumBytes: 512)
+        let link = try JSONDecoder().decode(RexTabLink?.self, from: data)
+        return link?.url != nil ? link : nil
+    }
+
     public func fetchDeviceWidgets(_ pairing: PhonePairing) async throws -> DeviceWidgetFeed {
         let request = deviceRequest("device-widgets", pairing: pairing)
         return try DeviceWidgetFeed.decode(await send(request, kind: .deviceWidgets, maximumBytes: DeviceWidgetFeed.maximumBytes))

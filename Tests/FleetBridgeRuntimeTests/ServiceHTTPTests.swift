@@ -63,6 +63,29 @@ import FleetBridgeCore
         XCTAssertEqual(feed.version,1);XCTAssertEqual(feed.widgets.map(\.name),["Fleet"])
         XCTAssertEqual(phone.respond(to:try parse(packet())).status,401)
     }
+    func testRexLookupRequiresPairedPublishedRowWithoutChangingState() async throws {
+        let engine = engine()
+        let before = engine.state
+        let phone = ServiceRouter(engine: engine, interface: .mobile, token: mobile)
+        let path = "/wokintosh/v1/rex-tab"
+        let empty = try engine.feed()
+        let route = PhoneRoute(publisherID: empty.publisherID, widgetID: try XCTUnwrap(empty.widgets.first?.id),
+                               rowID: "absent")
+        let body = try JSONEncoder().encode(route)
+        let unauthorized = await phone.respondToMobileRexLookup(try parse(packet("POST", path, token: admin, body: body))) { _ in
+            XCTFail("Bad bearer reached lookup")
+            return nil
+        }
+        XCTAssertEqual(unauthorized.status, 401)
+        let absent = await phone.respondToMobileRexLookup(try parse(packet("POST", path, token: mobile, body: body))) { _ in
+            XCTFail("An unpublished row reached lookup")
+            return nil
+        }
+        XCTAssertEqual(absent.status, 200)
+        XCTAssertEqual(absent.body, Data("null".utf8))
+        XCTAssertEqual(engine.state, before)
+    }
+
     func testDisabledPublicationIsUnavailableWithoutRevokingThePairing()throws {
         let engine=AgentStateEngine(),phone=ServiceRouter(engine:engine,interface:.mobile,token:mobile)
         XCTAssertEqual(phone.respond(to:try parse(packet(token:mobile))).status,503)

@@ -11,6 +11,7 @@ import FleetBridgeMacTransport
     private let python=LocalPythonDiscovery()
     private var task:Task<Void,Never>?
     private var controllingMusic: Set<String> = []
+    private var resolvingRexTab = false
     public private(set) var lastPollAt:Date?
     var didIngest: ((FleetBridgeSnapshot, Date) -> Void)?
     public private(set) var problem:String?
@@ -77,6 +78,60 @@ import FleetBridgeMacTransport
             return try engine.recordPlayback(reading, hostID: command.hostID, key: key)
         default: return false
         }
+    }
+
+    func resolveMobileRexTab(_ route: PhoneRoute) async -> RexTabLink? {
+        guard !resolvingRexTab, let source = rexSource(for: route) else { return nil }
+        resolvingRexTab = true
+        defer { resolvingRexTab = false }
+
+        let executable: String
+        let arguments: [String]
+        if let machine = source.machine {
+            guard let remote = RemoteCommand.rexTabArguments(destination: machine.destination,
+                    collectorPath: machine.collectorPath, provider: source.provider,
+                    sessionID: source.sessionID, hostID: source.hostID) else { return nil }
+            executable = "/usr/bin/ssh"
+            arguments = remote
+        } else {
+            guard let lookup = RemoteCommand.rexTabLookup(provider: source.provider, sessionID: source.sessionID,
+                    hostID: source.hostID), let interpreter = await python.path(),
+                  rexSource(for: route) == source else { return nil }
+            executable = interpreter
+            arguments = [collector.path] + lookup
+        }
+
+        let link = await Task.detached(priority: .userInitiated) {
+            guard let data = try? CommandRunner.run(executable, arguments: arguments, timeout: 3.5, maxBytes: 512),
+                  let decoded = try? JSONDecoder().decode(RexTabLink.self, from: data),
+                  decoded.url != nil else { return nil as RexTabLink? }
+            return decoded
+        }.value
+        guard rexSource(for: route) == source else { return nil }
+        return link
+    }
+
+    private struct RexSource: Equatable {
+        let hostID: String
+        let provider: String
+        let sessionID: String
+        let machine: RemoteHost?
+    }
+
+    private func rexSource(for route: PhoneRoute) -> RexSource? {
+        let now = Date()
+        guard engine.state.configuration.publishing.enabled,
+              let feed = try? engine.feed(at: now), let row = route.resolve(in: feed),
+              row.freshness(at: now) == .current, row.session.isHelper != true else { return nil }
+        let matchingFeeds = engine.state.feeds.filter { $0.value.connected && $0.value.snapshot?.host.id == row.hostID }
+        guard matchingFeeds.count == 1, let key = matchingFeeds.first?.key else { return nil }
+        var machine: RemoteHost?
+        if key != "local" {
+            guard let configured = engine.state.configuration.machines.first(where: { $0.id.uuidString == key && $0.enabled })
+            else { return nil }
+            machine = configured
+        }
+        return RexSource(hostID: row.hostID, provider: row.session.provider, sessionID: row.session.id, machine: machine)
     }
 
     private static func decodeReadback(_ value: String) -> SharedMusic? {

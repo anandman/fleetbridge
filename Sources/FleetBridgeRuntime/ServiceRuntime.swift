@@ -196,6 +196,14 @@ import FleetBridgeMacTransport
     }
     private func mobileRequest(_ request: ServiceHTTPRequest, router: ServiceRouter, token: String) async -> ServiceHTTPResult {
         guard !shuttingDown else { return ServiceHTTPResult(status: 503, message: "Unavailable") }
+        if request.isMobileRexLookup {
+            return await router.respondToMobileRexLookup(request) { route in
+                guard self.runningMobileToken == token else { return nil }
+                let link = await self.polling.resolveMobileRexTab(route)
+                guard !self.shuttingDown, self.runningMobileToken == token else { return nil }
+                return link
+            }
+        }
         if request.isMobileMusicAction {
             return await router.respondToMobileMusicControl(request) { command, target in
                 try await polling.controlMobileNowPlaying(command, target: target) {
