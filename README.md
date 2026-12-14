@@ -26,7 +26,7 @@ First migration backs up legacy client inputs privately, preserves the publisher
 
 The service has two authenticated **loopback-only** listeners:
 
-- Mobile: `127.0.0.1:8787`, existing `/wokintosh/v1/widgets` and `/wokintosh/v1/agent-actions` routes, plus `/wokintosh/v1/notifications`, `/wokintosh/v1/device-widgets`, and `/wokintosh/v1/music-actions` for paired devices. Publish only over private Tailscale Serve HTTPS 9443. No Funnel. Publishing and remote bookkeeping controls are opt-in.
+- Mobile: `127.0.0.1:8787`, existing `/wokintosh/v1/widgets` and `/wokintosh/v1/agent-actions` routes, plus `/wokintosh/v1/notifications`, `/wokintosh/v1/device-widgets`, `/wokintosh/v1/music-actions`, and `/wokintosh/v1/widget-refresh` for paired devices. Publish only over private Tailscale Serve HTTPS 9443. No Funnel. Publishing and remote bookkeeping controls are opt-in.
 - Local administration: an ephemeral loopback port and a separate random credential in private `data/service.json`. The phone key cannot read administration/state/configuration or install collectors. Never expose this port through Serve.
 
 Existing Tailscale configuration and pairing continue to work after migration. Credentials stay in Keychain. Bootstrap, registry, cache and state files are private; do not share them or commit them. The CLI `status` output omits credentials. Feed 1 MiB/action 16 KiB/admin-request 1 MiB limits and stale/idempotent action checks are enforced. State commits finish before successful acknowledgement. A disconnected source retains its original observation time and is reported offline.
@@ -56,6 +56,10 @@ On the hub, select the sources in Wokintosh **Settings → iPhone & iPad**. The 
 To supply calendars on a Mac, open FleetBridge Sources on that Mac, connect Calendar, and grant full Calendar access when asked. Choose which calendars to share through the collector. Widgets on the same Mac can display locally available calendars without enabling sharing. Remote snapshots contain only selected calendars and upcoming event titles and times. The FleetBridge Sources login item continues collection when Wokintosh is closed.
 
 Add or edit a Weather widget in Wokintosh to choose a location and units. FleetBridge remembers those choices privately and reads forecasts in the background. The weather provider receives the chosen location or search terms when a forecast or place lookup is requested.
+
+## Commandore automatic widget refresh
+
+On iOS and iPadOS 26 or later, a paired device can opt in to automatic Home Screen widget refresh. FleetBridge uses the existing APNs configuration to send a content-changed signal for Agent list changes, track or playback changes, and System health or pressure changes. It groups changes per device. The signal contains only an invalidation. Agent, music, and machine readings are fetched over the private tailnet feed. WidgetKit continues to schedule timeline refreshes and decides when to deliver signals.
 
 ## Commandore push notifications
 

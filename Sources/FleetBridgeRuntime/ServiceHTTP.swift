@@ -70,6 +70,7 @@ public enum ServiceInterface:Sendable {case mobile,admin}
     public var statusProvider:(()->ServiceStatus?)?
     public var pairingProvider:(()throws->PhonePairing?)?
     public var onRotateKey:(()throws->Void)?
+    var onWidgetRefreshRegistration: ((WidgetRefreshRegistration, Date) throws -> WidgetRefreshReceipt)?
     var onNotificationRegistration: ((AgentNotificationRegistration, Date) throws -> AgentNotificationReceipt)?
     public var onMigration:((ServiceMigrationRequest)throws->Void)?
     var weatherService: WeatherService?
@@ -85,6 +86,18 @@ public enum ServiceInterface:Sendable {case mobile,admin}
                 }
                 if ["GET", "HEAD"].contains(request.method), ["/v1/device-widgets", "/wokintosh/v1/device-widgets"].contains(request.path) {
                     return reply(200, "OK", try DeviceWidgetRouting.feed(in: engine.state, at: now).encoded())
+                }
+                if request.method == "POST", ["/v1/widget-refresh", "/wokintosh/v1/widget-refresh"].contains(request.path) {
+                    guard request.body.count <= WidgetRefreshRegistration.maximumBytes else { return reply(413, "Request Too Large") }
+                    let registration = try JSONDecoder().decode(WidgetRefreshRegistration.self, from: request.body)
+                    guard registration.isValid else { return reply(400, "Bad Request") }
+                    let publishing = engine.state.configuration.publishing
+                    guard publishing.enabled, registration.publisherID == publishing.publisherID else {
+                        return reply(403, "Widget Refresh Unavailable")
+                    }
+                    guard let onWidgetRefreshRegistration else { throw FleetBridgeError.unavailable }
+                    let receipt = try onWidgetRefreshRegistration(registration, now)
+                    return reply(200, "OK", try JSONEncoder().encode(receipt))
                 }
                 if request.method=="POST",["/v1/notifications","/wokintosh/v1/notifications"].contains(request.path) {
                     guard request.body.count <= AgentNotificationRegistration.maximumBytes else { return reply(413, "Request Too Large") }

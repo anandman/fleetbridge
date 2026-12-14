@@ -49,6 +49,33 @@ public enum AgentPushResult: Equatable, Sendable {
 
     public func deliver(_ kind: AgentAlertKind, id: UUID, token: String, environment: AgentPushEnvironment, at now: Date,
                         sealedPreview: String? = nil) async -> AgentPushResult {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .withoutEscapingSlashes
+        guard let payload = try? encoder.encode(AlertPayload(kind: kind, sealedPreview: sealedPreview)) else { return .failed }
+        return await deliver(token: token, environment: environment, at: now, delivery: .init(
+            payload: payload, type: "alert", topicSuffix: "", priority: "10", expiration: "0",
+            collapseID: id.uuidString.lowercased()))
+    }
+
+    public func refreshWidgets(token: String, environment: AgentPushEnvironment, at now: Date) async -> AgentPushResult {
+        let expiration = now.timeIntervalSince1970.rounded(.down) + 180
+        guard let until = Int64(exactly: expiration) else { return .failed }
+        return await deliver(token: token, environment: environment, at: now, delivery: .init(
+            payload: Data(#"{"aps":{"content-changed":true}}"#.utf8), type: "widgets",
+            topicSuffix: ".push-type.widgets", priority: "5", expiration: String(until), collapseID: "widget-refresh"))
+    }
+
+    private struct PushDelivery {
+        let payload: Data
+        let type: String
+        let topicSuffix: String
+        let priority: String
+        let expiration: String
+        let collapseID: String
+    }
+
+    private func deliver(token: String, environment: AgentPushEnvironment, at now: Date,
+                         delivery: PushDelivery) async -> AgentPushResult {
         let timestamp = now.timeIntervalSince1970
         guard let credentials = matchingCredentials(for: environment), timestamp >= 1,
               let issuedAt = Int64(exactly: timestamp.rounded(.down)),
@@ -66,15 +93,12 @@ public enum AgentPushResult: Equatable, Sendable {
             request.httpMethod = "POST"
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.setValue("bearer \(try authorizationToken(using: credentials, issuedAt: issuedAt))", forHTTPHeaderField: "Authorization")
-            request.setValue(credentials.topic, forHTTPHeaderField: "apns-topic")
-            request.setValue("alert", forHTTPHeaderField: "apns-push-type")
-            request.setValue("10", forHTTPHeaderField: "apns-priority")
-            // The alert describes current state, so request immediate-only delivery.
-            request.setValue("0", forHTTPHeaderField: "apns-expiration")
-            request.setValue(id.uuidString.lowercased(), forHTTPHeaderField: "apns-collapse-id")
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = .withoutEscapingSlashes
-            request.httpBody = try encoder.encode(AlertPayload(kind: kind, sealedPreview: sealedPreview))
+            request.setValue(credentials.topic + delivery.topicSuffix, forHTTPHeaderField: "apns-topic")
+            request.setValue(delivery.type, forHTTPHeaderField: "apns-push-type")
+            request.setValue(delivery.priority, forHTTPHeaderField: "apns-priority")
+            request.setValue(delivery.expiration, forHTTPHeaderField: "apns-expiration")
+            request.setValue(delivery.collapseID, forHTTPHeaderField: "apns-collapse-id")
+            request.httpBody = delivery.payload
             return try await send(request)
         } catch {
             return .failed

@@ -92,10 +92,10 @@ struct AgentNotificationQueue: Codable, Equatable {
     private var pairingToken: String?
     private var drain: Task<Void, Never>?
 
-    init(directory: URL, engine: AgentStateEngine) {
+    init(directory: URL, engine: AgentStateEngine, sender: AgentPushSender? = nil) {
         self.engine = engine
         file = directory.appendingPathComponent("notification-subscriptions.json")
-        sender = AgentPushSender(directory: directory)
+        self.sender = sender ?? AgentPushSender(directory: directory)
         do {
             if let stored = try ServicePrivateFiles.read(file, maximumBytes: Self.maximumBytes) {
                 queue = try JSONDecoder().decode(AgentNotificationQueue.self, from: stored)

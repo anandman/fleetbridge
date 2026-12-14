@@ -15,6 +15,7 @@ import FleetBridgeMacTransport
     private let polling:ServicePolling
     private let weather: WeatherService
     private let notifications: AgentNotificationDelivery
+    private let widgetRefresh: WidgetRefreshDelivery
     private var adminServer:ServiceHTTPServer?
     private var mobileServer:ServiceHTTPServer?
     private var adminPort:UInt16=0
@@ -36,7 +37,12 @@ import FleetBridgeMacTransport
         self.credentials=credentials;requestedMobilePort=mobilePort;recoveryInterval=max(0.1,min(8,pollInterval))
         adminToken=try ServicePrivateFiles.randomToken()
         polling=ServicePolling(engine:engine,collector:collector,interval:pollInterval)
-        notifications = AgentNotificationDelivery(directory: self.directory, engine: engine)
+        let pushSender = AgentPushSender(directory: self.directory)
+        notifications = AgentNotificationDelivery(directory: self.directory, engine: engine, sender: pushSender)
+        widgetRefresh = WidgetRefreshDelivery(directory: self.directory, sender: pushSender)
+        engine.didCommit = { [weak widgetRefresh] snapshot, now in
+            widgetRefresh?.observe(snapshot, at: now)
+        }
         weather = WeatherService(directory: self.directory)
         polling.didIngest = { [weak notifications] snapshot, now in
             notifications?.observe(snapshot, at: now)
@@ -99,6 +105,7 @@ import FleetBridgeMacTransport
         await polling.stop()
         await weather.stop()
         await notifications.shutdown()
+        await widgetRefresh.shutdown()
         if let saved=try? ServiceRegistryFile.load(directory:directory),saved.instanceID==instanceID {
             try? FileManager.default.removeItem(at:directory.appendingPathComponent("service.json"))
         }
@@ -150,6 +157,7 @@ import FleetBridgeMacTransport
         guard !shuttingDown else {return}
         guard engine.state.configuration.publishing.enabled else {
             notifications.activate(token: nil)
+            widgetRefresh.activate(token: nil, publisherID: engine.state.configuration.publishing.publisherID)
             if let server=mobileServer {await server.stop()}
             mobileServer=nil;mobilePort=nil;runningMobileToken=nil;connectionProblem=nil;return
         }
@@ -162,10 +170,15 @@ import FleetBridgeMacTransport
         if mobileServer != nil,runningMobileToken==token {return}
         if let server=mobileServer {
             notifications.activate(token: nil)
+            widgetRefresh.activate(token: nil, publisherID: engine.state.configuration.publishing.publisherID)
             await server.stop()
         }
         mobileServer=nil;mobilePort=nil;runningMobileToken=nil
         let router=ServiceRouter(engine:engine,interface:.mobile,token:token)
+        router.onWidgetRefreshRegistration = { [weak self] registration, now in
+            guard let self, self.runningMobileToken == token else { throw FleetBridgeError.unavailable }
+            return try self.widgetRefresh.register(registration, at: now)
+        }
         router.onNotificationRegistration = { [weak self] registration, now in
             guard let self, self.runningMobileToken == token else { throw FleetBridgeError.unavailable }
             return try self.notifications.register(registration, at: now)
@@ -178,6 +191,7 @@ import FleetBridgeMacTransport
             let port=try await server.start()
             mobileServer=server;mobilePort=port;runningMobileToken=token;connectionProblem=nil
             notifications.activate(token: token)
+            widgetRefresh.activate(token: token, publisherID: account)
         } catch {await server.stop();throw error}
     }
     private func mobileRequest(_ request: ServiceHTTPRequest, router: ServiceRouter, token: String) async -> ServiceHTTPResult {

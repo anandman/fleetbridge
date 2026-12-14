@@ -299,6 +299,66 @@ final class DeviceWidgetTests: XCTestCase {
         XCTAssertEqual(result.status, 403)
     }
 
+    func testWidgetRefreshFingerprintsIgnoreRoutinePollsAndIncludeThreeKinds() throws {
+        var state = fixture()
+        state.configuration.publishing.deviceWidgets = .init(musicHostIDs: ["remote-host"], systemHostIDs: ["local-host"])
+        let engine = AgentStateEngine(state: state)
+        var configuration = engine.state.configuration
+        let index = try XCTUnwrap(configuration.views.indices.first)
+        configuration.views[index].published = true
+        try engine.updateConfiguration(configuration, expectedRevision: configuration.revision)
+        var feeds = engine.state.feeds
+        let remote = try XCTUnwrap(state.configuration.machines.first).id.uuidString
+        let kinds = Set(WidgetRefreshKind.allCases)
+        func current() -> [WidgetRefreshKind: Data] { WidgetRefreshContent.fingerprints(in: engine.snapshot, kinds: kinds, at: now) }
+        let original = current()
+        XCTAssertEqual(Set(original.keys), kinds)
+        feeds["local"]?.snapshot?.system.cpuPercent = 39
+        feeds["local"]?.snapshot?.sessions[0].updatedAt = now.addingTimeInterval(1)
+        feeds[remote]?.snapshot?.sharedSources?.music?.updatedAt = now.addingTimeInterval(1)
+        try engine.ingest(feeds, at: now)
+        XCTAssertEqual(current(), original)
+
+        feeds["local"]?.snapshot?.sessions[0].state = .needsAttention
+        try engine.ingest(feeds, at: now)
+        let needsYou = current()
+        XCTAssertNotEqual(needsYou[.agents], original[.agents])
+        XCTAssertEqual(needsYou[.system], original[.system])
+        XCTAssertEqual(needsYou[.nowPlaying], original[.nowPlaying])
+
+        feeds[remote]?.snapshot?.sharedSources?.music?.title = "Next song"
+        feeds["local"]?.snapshot?.system.cpuPercent = 95
+        try engine.ingest(feeds, at: now)
+        XCTAssertNotEqual(current()[.nowPlaying], needsYou[.nowPlaying])
+        XCTAssertNotEqual(current()[.system], needsYou[.system])
+    }
+
+    func testWidgetRefreshRegistrationRequiresPrivatePairingAndMatchesPublisher() throws {
+        let engine = AgentStateEngine(state: fixture())
+        let mobile = ServiceRouter(engine: engine, interface: .mobile, token: token)
+        let admin = ServiceRouter(engine: engine, interface: .admin, token: token)
+        var registered: [WidgetRefreshRegistration] = []
+        mobile.onWidgetRefreshRegistration = { registration, _ in
+            registered.append(registration)
+            return WidgetRefreshReceipt(registered: true, deliveryConfigured: true)
+        }
+        let registration = WidgetRefreshRegistration(
+            publisherID: engine.state.configuration.publishing.publisherID, deviceID: UUID(), revision: 1,
+            options: WidgetRefreshOptions(deviceToken: String(repeating: "a1", count: 32), environment: .sandbox,
+                                          kinds: Set(WidgetRefreshKind.allCases)))
+        let body = try JSONEncoder().encode(registration)
+        let path = "/wokintosh/v1/widget-refresh"
+        XCTAssertEqual(mobile.respond(to: request("POST", path, auth: "wrong", body: body), at: now).status, 401)
+        XCTAssertEqual(admin.respond(to: request("POST", path, body: body), at: now).status, 404)
+        let wrong = WidgetRefreshRegistration(publisherID: UUID(), deviceID: registration.deviceID, revision: 1,
+                                              options: registration.options)
+        XCTAssertEqual(mobile.respond(to: request("POST", path, body: try JSONEncoder().encode(wrong)), at: now).status, 403)
+        let response = mobile.respond(to: request("POST", path, body: body), at: now)
+        XCTAssertEqual(response.status, 200)
+        XCTAssertEqual(try JSONDecoder().decode(WidgetRefreshReceipt.self, from: response.body).registered, true)
+        XCTAssertEqual(registered, [registration])
+    }
+
     private func fixture(at timestamp: Date? = nil) -> FleetBridgeState {
         let date = timestamp ?? now
         var state = FleetBridgeState()

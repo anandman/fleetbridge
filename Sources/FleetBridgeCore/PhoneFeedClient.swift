@@ -49,6 +49,17 @@ public final class PhoneFeedClient:@unchecked Sendable {
         let data=try await send(request,kind:.legacyRead,maximumBytes:AgentNotificationRegistration.maximumBytes)
         return try JSONDecoder().decode(AgentNotificationReceipt.self,from:data)
     }
+    public func registerWidgetRefresh(_ registration: WidgetRefreshRegistration,
+                                      pairing: PhonePairing) async throws -> WidgetRefreshReceipt {
+        guard registration.isValid else { throw FleetBridgeError.invalid }
+        var request = deviceRequest("widget-refresh", pairing: pairing)
+        request.httpMethod = "POST"
+        request.httpBody = try JSONEncoder().encode(registration)
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let data = try await send(request, kind: .widgetRefresh, maximumBytes: WidgetRefreshRegistration.maximumBytes)
+        return try JSONDecoder().decode(WidgetRefreshReceipt.self, from: data)
+    }
+
     public func fetchDeviceWidgets(_ pairing: PhonePairing) async throws -> DeviceWidgetFeed {
         let request = deviceRequest("device-widgets", pairing: pairing)
         return try DeviceWidgetFeed.decode(await send(request, kind: .deviceWidgets, maximumBytes: DeviceWidgetFeed.maximumBytes))
@@ -90,7 +101,7 @@ public final class PhoneFeedClient:@unchecked Sendable {
 }
 
 private enum PhoneRequestKind {
-    case legacyRead, agentControl, deviceWidgets, musicControl
+    case legacyRead, agentControl, deviceWidgets, musicControl, widgetRefresh
 
     func rejection(status: Int) -> Error {
         if status == 401 { return PhoneFetchError.unauthorized }
@@ -100,6 +111,10 @@ private enum PhoneRequestKind {
         case .agentControl:
             if [403, 405].contains(status) { return AgentControlError.disabled }
             if status == 409 { return AgentControlError.conflict }
+            return PhoneFetchError.unavailable
+        case .widgetRefresh:
+            if status == 404 { return FleetBridgeError.unsupported }
+            if status == 409 { return FleetBridgeError.conflict }
             return PhoneFetchError.unavailable
         case .deviceWidgets:
             return PhoneFetchError.unavailable

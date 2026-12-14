@@ -89,6 +89,85 @@ import FleetBridgeCore
         XCTAssertTrue(key.publicKey.isValidSignature(signature, for: Data("\(jwt[0]).\(jwt[1])".utf8)))
     }
 
+    func testWidgetRefreshUsesTheWidgetTopicAndOnlyAContentChangedSignal() async throws {
+        let directory = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        defer { PushURLProtocol.stub.reset() }
+        try install(P256.Signing.PrivateKey(), in: directory)
+        let sender = AgentPushSender(directory: directory, protocolClasses: [PushURLProtocol.self])
+        PushURLProtocol.stub.respond(status: 200)
+        let result = await sender.refreshWidgets(token: deviceToken, environment: .sandbox, at: now)
+        XCTAssertEqual(result, .accepted)
+        let request = try XCTUnwrap(PushURLProtocol.stub.requests.first)
+        XCTAssertEqual(request.value(forHTTPHeaderField: "apns-topic"), topic + ".push-type.widgets")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "apns-push-type"), "widgets")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "apns-priority"), "5")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "apns-collapse-id"), "widget-refresh")
+        let body = try XCTUnwrap(request.httpBody)
+        let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: [String: Bool]])
+        XCTAssertEqual(payload, ["aps": ["content-changed": true]])
+    }
+
+    func testWidgetRefreshCoalescesCommitsAndStopsAfterOptOut() async throws {
+        let directory = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        defer { PushURLProtocol.stub.reset() }
+        try install(P256.Signing.PrivateKey(), in: directory)
+        let sender = AgentPushSender(directory: directory, protocolClasses: [PushURLProtocol.self])
+        PushURLProtocol.stub.respond(status: 200)
+        var state = FleetBridgeState()
+        state.configuration.publishing.enabled = true
+        let engine = AgentStateEngine(state: state)
+        var configuration = engine.state.configuration
+        let index = try XCTUnwrap(configuration.views.indices.first)
+        configuration.views[index].published = true
+        try engine.updateConfiguration(configuration, expectedRevision: configuration.revision)
+        let publisherID = configuration.publishing.publisherID
+        let delivery = WidgetRefreshDelivery(directory: directory, sender: sender)
+        delivery.activate(token: String(repeating: "A", count: 43), publisherID: publisherID)
+        let device = UUID()
+        let options = WidgetRefreshOptions(deviceToken: deviceToken, environment: .sandbox, kinds: [.agents, .system])
+        XCTAssertTrue(try delivery.register(.init(publisherID: publisherID, deviceID: device, revision: 1,
+                                                  options: options), at: now).deliveryConfigured)
+        func observe(_ status: AgentState, offset: TimeInterval) throws {
+            let at = now.addingTimeInterval(offset)
+            let session = AgentSession(id: "fixture", provider: "codex", title: "Fixture agent", project: "Fixture",
+                                       state: status, updatedAt: at)
+            let snapshot = Snapshot(schemaVersion: 1, host: HostInfo(id: "local", name: "Test Mac", platform: "macos"),
+                                    generatedAt: at, sessions: [session], system: SystemReading())
+            try engine.ingest(["local": FeedStatus(name: "Test Mac", snapshot: snapshot, refreshedAt: at)], at: at)
+            delivery.observe(engine.snapshot, at: at)
+        }
+        try observe(.working, offset: 0)
+        try observe(.working, offset: 1)
+        XCTAssertTrue(PushURLProtocol.stub.requests.isEmpty)
+        try observe(.needsAttention, offset: 2)
+        try await waitForWidgetSignals(1)
+        try observe(.finished, offset: 3)
+        XCTAssertEqual(PushURLProtocol.stub.requests.count, 1)
+        try observe(.finished, offset: 100)
+        try await waitForWidgetSignals(2)
+        XCTAssertFalse(try delivery.register(.init(publisherID: publisherID, deviceID: device, revision: 2,
+                                                   options: nil), at: now.addingTimeInterval(101)).registered)
+        XCTAssertThrowsError(try delivery.register(.init(publisherID: publisherID, deviceID: device, revision: 1,
+                                                        options: options), at: now.addingTimeInterval(102)))
+        try observe(.working, offset: 200)
+        await delivery.shutdown()
+        XCTAssertEqual(PushURLProtocol.stub.requests.count, 2)
+    }
+
+    private func waitForWidgetSignals(_ count: Int) async throws {
+        for _ in 0..<100 {
+            if PushURLProtocol.stub.requests.count >= count {
+                // Allow the request's mocked response to finish before the next observation.
+                try await Task.sleep(for: .milliseconds(50))
+                return
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTFail("Missing WidgetKit signal")
+    }
+
     func testAPNsPayloadKeepsTheNameAndStatusInsideTheEncryptedPreview() async throws {
         let directory = temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }

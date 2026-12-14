@@ -12,6 +12,7 @@ public enum AgentControlOrigin {case mobile,local(AgentView)}
     private var versions:[String:UUID]=[:]
     private var applied:[UUID:(AgentControlCommand,AgentView,Date)]=[:]
     private let persist:(FleetBridgeState)throws->Void
+    var didCommit: ((FleetBridgeSnapshot, Date) -> Void)?
     public var snapshot:FleetBridgeSnapshot {FleetBridgeSnapshot(state:state,epoch:epoch,versions:versions,authorityID:authorityID,sequence:sequence)}
     public init(state:FleetBridgeState=FleetBridgeState(),persist:@escaping(FleetBridgeState)throws->Void={_ in}) {
         var state=state;state.configuration.ensureFleetView();self.state=state;self.persist=persist
@@ -162,7 +163,12 @@ public enum AgentControlOrigin {case mobile,local(AgentView)}
         if applied.count>=2048 {applied.removeAll()}
         applied[command.id]=(command,view,now)
     }
-    private func commit(_ next:FleetBridgeState)throws {try persist(next);state=next;sequence &+= 1}
+    private func commit(_ next:FleetBridgeState)throws {
+        try persist(next)
+        state=next
+        sequence &+= 1
+        didCommit?(snapshot, Date())
+    }
     private func invalidate(_ id:String) {
         if versions.count>=2048 {epoch=UUID();versions.removeAll();applied.removeAll()}
         versions[id]=UUID()
