@@ -30,7 +30,7 @@ from datetime import datetime, timezone, timedelta
 from contextlib import contextmanager
 from urllib.parse import urlsplit, parse_qsl, quote, unquote
 
-COLLECTOR_VERSION = '2.1.11'
+COLLECTOR_VERSION = '2.1.12'
 MAX_COLLECTOR_BYTES = 1024 * 1024
 
 MAX_LOG_BYTES = 2 * 1024 * 1024
@@ -1934,10 +1934,68 @@ def read_codex(path, now, title_index=None, previous_background=None):
     return read_background(path, session, now, previous_background)
 
 
+def claude_helper_metadata(path):
+    if path.parent.name != 'subagents' or not path.stem.startswith('agent-'):
+        return None
+    metadata = path.with_suffix('.meta.json')
+    try:
+        info = metadata.lstat()
+    except OSError:
+        return None
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022 or info.st_size > 32768:
+        return None
+    return metadata, info
+
+
+def claude_helper_finished_at(path, last_activity, now):
+    observed = claude_helper_metadata(path)
+    if observed is None:
+        return None
+    metadata, info = observed
+    result = bounded_json(metadata, 32768)
+    if not isinstance(result, dict) or result.get('finished') is not True:
+        return None
+    current = claude_helper_metadata(path)
+    if current is None or any(getattr(info, field) != getattr(current[1], field)
+                              for field in ('st_ino', 'st_mtime_ns', 'st_ctime_ns', 'st_size')):
+        return None
+    # The explicit flag proves the helper ended. Its write time orders that
+    # observation against transcript activity if the same helper later resumes.
+    if not parse_time(last_activity, now).timestamp() <= info.st_mtime <= now.timestamp():
+        return None
+    return datetime.fromtimestamp(info.st_mtime, timezone.utc)
+
+
+def finish_uncertain_claude_helpers(session, parent_path, now):
+    background = session.get('background')
+    if not background or session.get('parentId') or session['id'] != parent_path.stem:
+        return
+    children = parent_path.with_suffix('') / 'subagents'
+    for task in tuple(background['tasks']):
+        identity = task['id']
+        if task['kind'] != 'subagent' or task['status'] not in BACKGROUND_ACTIVE or not background_id(identity):
+            continue
+        child = children / ('agent-' + identity + '.jsonl')
+        try:
+            info = child.lstat()
+        except OSError:
+            continue
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+            continue
+        # An older child can be outside the transcript inventory. Its exact final
+        # marker still supersedes the cached task, unless the child wrote again.
+        latest = max(parse_time(task['updatedAt'], now), parse_time(task['observedAt'], now),
+                     datetime.fromtimestamp(info.st_mtime, timezone.utc))
+        finished = claude_helper_finished_at(child, latest, now)
+        if finished is not None:
+            observe_background_task(background, identity, 'subagent', 'ended', finished)
+
+
 def read_claude(path, now, previous_background=None):
     session = None
     title = None
     last_time = now
+    compacted_at = set()
     for item in records(path):
         if item is SCAN_GAP:
             if session:
@@ -1961,6 +2019,9 @@ def read_claude(path, now, previous_background=None):
         if item.get('cwd'):
             session['project'] = clean(Path(item['cwd']).name, 90)
         kind = item.get('type')
+        if kind == 'user' and item.get('isCompactSummary') is True:
+            compacted_at.add(stamp(last_time))
+            continue
         if kind == 'continued-in' and not parent and identity == session['id'] == path.stem:
             target = canonical_thread_id(item.get('continuedInSessionId'))
             handoff_at = parse_time(item.get('timestamp'), None)
@@ -1985,6 +2046,17 @@ def read_claude(path, now, previous_background=None):
             handoff = session.get('_continuedIn')
             if handoff and last_time > parse_time(handoff['at'], now):
                 session.pop('_continuedIn')  # The original transcript has fresh activity.
+    if session and session.get('parentId') == path.parent.parent.name and session['state'] in ('working', 'unknown'):
+        finished = claude_helper_finished_at(path, session['updatedAt'], now)
+        if finished is not None:
+            session.update(state='finished', activity='Helper finished', updatedAt=stamp(finished))
+    if (session and previous_background and previous_background.get('foregroundState') in ('working', 'unknown') and
+            previous_background.get('foregroundUpdatedAt') in compacted_at):
+        # A known compaction summary was cached as a user turn by older collectors.
+        # Keep the task history and use genuine transcript evidence for the foreground.
+        previous_background = dict(previous_background, foregroundState=session['state'],
+                                   foregroundUpdatedAt=session['updatedAt'])
+        previous_background.pop('foregroundObservedAt', None)
     return read_background(path, session, now, previous_background)
 
 
@@ -3645,7 +3717,11 @@ def make_snapshot(home, state_dir, now, host_name=None, diagnostics=False, rex_l
                     # Reparse old helper metadata while retaining cached background evidence.
                     fingerprint.append('helper-purpose-v1')
                 else:
-                    fingerprint.append('claude-continuation-v1')
+                    fingerprint.append('claude-helper-finished-v1')
+                    metadata = claude_helper_metadata(path)
+                    if metadata:
+                        info_meta = metadata[1]
+                        fingerprint.extend([info_meta.st_ino, info_meta.st_mtime_ns, info_meta.st_ctime_ns, info_meta.st_size])
                 entry = cached.get(key_hash)
                 previous = (entry.get('session') or {}).get('background') if isinstance(entry, dict) else None
                 if isinstance(entry, dict) and 'session' in entry and entry.get('fingerprint') == fingerprint:
@@ -3774,6 +3850,10 @@ def make_snapshot(home, state_dir, now, host_name=None, diagnostics=False, rex_l
             parsed['background'] = copy.deepcopy(current['background'])
     save_parse_cache(state_dir / 'parse-cache.json', next_cache)
     merge_helper_background(sessions, now)
+    for key, path in transcript_paths.items():
+        if key[0] == 'claude':
+            finish_uncertain_claude_helpers(sessions[key], path, now)
+            finalize(sessions[key], now)
     goal_identities = merge_goal_markers(sessions, state_dir, home, transcript_identities)
     if goal_identities is None:
         errors.append('Goal status unavailable')
