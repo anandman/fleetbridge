@@ -13,14 +13,14 @@ public enum PhoneFetchError:Error,Equatable,LocalizedError {
 }
 
 public final class PhoneFeedClient:@unchecked Sendable {
-    private let configuration:URLSessionConfiguration
-    public init(configuration:URLSessionConfiguration = .ephemeral) {
-        self.configuration=configuration.copy() as! URLSessionConfiguration
-        self.configuration.urlCache=nil
-        self.configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
-        self.configuration.timeoutIntervalForRequest=15
-        self.configuration.timeoutIntervalForResource=20
-        self.configuration.httpShouldSetCookies=false
+    private static let defaultTransport = BoundedHTTPTransport(configuration: .ephemeral,
+                                                                requestTimeout: 15, resourceTimeout: 20)
+    private let transport: BoundedHTTPTransport
+
+    public init(configuration: URLSessionConfiguration? = nil) {
+        transport = configuration.map {
+            BoundedHTTPTransport(configuration: $0, requestTimeout: 15, resourceTimeout: 20)
+        } ?? Self.defaultTransport
     }
     public func fetch(_ pairing:PhonePairing)async throws->PublishedWidgetFeed {
         var request=URLRequest(url:pairing.endpointURL)
@@ -72,6 +72,18 @@ public final class PhoneFeedClient:@unchecked Sendable {
         return link?.url != nil ? link : nil
     }
 
+    public func fetchUsage(_ pairing: PhonePairing) async throws -> UsageFeed {
+        let data = try await send(deviceRequest("usage", pairing: pairing), kind: .versionedFeed,
+                                  maximumBytes: UsageFeed.maximumBytes)
+        return try UsageFeed.decode(data)
+    }
+
+    public func fetchGiteaIssues(_ pairing: PhonePairing) async throws -> GiteaIssueFeed {
+        let data = try await send(deviceRequest("gitea-issues", pairing: pairing), kind: .versionedFeed,
+                                  maximumBytes: GiteaIssueFeed.maximumBytes)
+        return try GiteaIssueFeed.decode(data)
+    }
+
     public func fetchDeviceWidgets(_ pairing: PhonePairing) async throws -> DeviceWidgetFeed {
         let request = deviceRequest("device-widgets", pairing: pairing)
         return try DeviceWidgetFeed.decode(await send(request, kind: .deviceWidgets, maximumBytes: DeviceWidgetFeed.maximumBytes))
@@ -103,17 +115,14 @@ public final class PhoneFeedClient:@unchecked Sendable {
     }
 
     private func send(_ request:URLRequest,kind:PhoneRequestKind,maximumBytes:Int=PublishedWidgetFeed.maximumBytes)async throws->Data {
-        let operation=PhoneFetchOperation(kind:kind,maximumBytes:maximumBytes)
-        return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation {continuation in
-                operation.start(request,configuration:configuration,continuation:continuation)
-            }
-        } onCancel: {operation.cancel()}
+        try await transport.send(request, limits: .init(maximumBytes: maximumBytes,
+            invalid: PhoneFetchError.invalidResponse, oversized: PhoneFetchError.oversized,
+            rejection: { kind.rejection(status: $0) }))
     }
 }
 
 private enum PhoneRequestKind {
-    case legacyRead, agentControl, deviceWidgets, musicControl, widgetRefresh
+    case legacyRead, agentControl, deviceWidgets, musicControl, widgetRefresh, versionedFeed
 
     func rejection(status: Int) -> Error {
         if status == 401 { return PhoneFetchError.unauthorized }
@@ -128,6 +137,8 @@ private enum PhoneRequestKind {
             if status == 404 { return FleetBridgeError.unsupported }
             if status == 409 { return FleetBridgeError.conflict }
             return PhoneFetchError.unavailable
+        case .versionedFeed:
+            return status == 404 ? FleetBridgeError.unsupported : PhoneFetchError.unavailable
         case .deviceWidgets:
             return PhoneFetchError.unavailable
         case .musicControl:
@@ -139,69 +150,5 @@ private enum PhoneRequestKind {
             default: return FleetMusicError.unconfirmed
             }
         }
-    }
-}
-
-/// Stream into a bounded buffer. URLSession's data(for:) would allocate the whole
-/// response before a size check, and redirects must never forward the access key.
-private final class PhoneFetchOperation:NSObject,URLSessionDataDelegate,@unchecked Sendable {
-    private let kind:PhoneRequestKind
-    private let maximumBytes:Int
-    init(kind:PhoneRequestKind,maximumBytes:Int) {
-        self.kind=kind
-        self.maximumBytes=maximumBytes
-        super.init()
-    }
-    private let lock=NSLock()
-    private var continuation:CheckedContinuation<Data,Error>?
-    private var session:URLSession?
-    private var task:URLSessionDataTask?
-    private var bytes=Data()
-    private var cancelled=false
-    func start(_ request:URLRequest,configuration:URLSessionConfiguration,continuation:CheckedContinuation<Data,Error>) {
-        lock.lock()
-        self.continuation=continuation
-        if cancelled {lock.unlock();finish(.failure(CancellationError()));return}
-        let session=URLSession(configuration:configuration,delegate:self,delegateQueue:nil)
-        let task=session.dataTask(with:request)
-        self.session=session;self.task=task
-        lock.unlock();task.resume()
-    }
-    func cancel() {
-        lock.lock();cancelled=true;lock.unlock()
-        finish(.failure(CancellationError()))
-    }
-    private func finish(_ result:Result<Data,Error>) {
-        lock.lock()
-        guard let continuation else {lock.unlock();return}
-        self.continuation=nil
-        let session=self.session;self.session=nil;task=nil;bytes=Data()
-        lock.unlock()
-        session?.invalidateAndCancel()
-        continuation.resume(with:result)
-    }
-    func urlSession(_ session:URLSession,task:URLSessionTask,willPerformHTTPRedirection response:HTTPURLResponse,newRequest request:URLRequest,completionHandler:@escaping(URLRequest?)->Void) {
-        completionHandler(nil)
-    }
-    func urlSession(_ session:URLSession,dataTask:URLSessionDataTask,didReceive response:URLResponse,completionHandler:@escaping(URLSession.ResponseDisposition)->Void) {
-        guard let http=response as? HTTPURLResponse else {completionHandler(.cancel);finish(.failure(PhoneFetchError.invalidResponse));return}
-        guard http.statusCode==200 else {
-            completionHandler(.cancel)
-            finish(.failure(kind.rejection(status: http.statusCode)))
-            return
-        }
-        guard response.expectedContentLength<=maximumBytes else {completionHandler(.cancel);finish(.failure(PhoneFetchError.oversized));return}
-        completionHandler(.allow)
-    }
-    func urlSession(_ session:URLSession,dataTask:URLSessionDataTask,didReceive data:Data) {
-        lock.lock()
-        guard continuation != nil else {lock.unlock();return}
-        guard data.count<=maximumBytes-bytes.count else {lock.unlock();finish(.failure(PhoneFetchError.oversized));return}
-        bytes.append(data);lock.unlock()
-    }
-    func urlSession(_ session:URLSession,task:URLSessionTask,didCompleteWithError error:Error?) {
-        if let error {finish(.failure(error));return}
-        lock.lock();let data=bytes;lock.unlock()
-        finish(.success(data))
     }
 }

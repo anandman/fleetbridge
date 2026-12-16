@@ -188,9 +188,9 @@ class GoalDatabaseTests(unittest.TestCase):
         self.assertTrue(sessions[('codex', 'fixture')]['goalBlocked'])
         self.assertFalse(self.database.exists(), 'Read-only polling must never create a missing database')
 
-    def test_real_permission_attention_still_wins_over_database_goal(self):
+    def test_real_input_attention_still_wins_over_database_goal(self):
         self.goal()
-        agent.ingest_hook('codex', {'session_id': 'fixture', 'hook_event_name': 'PermissionRequest'},
+        agent.ingest_hook('codex', {'session_id': 'fixture', 'hook_event_name': 'PreToolUse', 'tool_name': 'request_user_input'},
                           self.home, self.state, NOW)
         result = self.sessions()[('codex', 'fixture')]
         self.assertEqual((result['state'], result['goalBlocked']), ('needsAttention', True))

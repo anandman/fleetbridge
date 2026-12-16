@@ -23,14 +23,33 @@ public enum RemoteInstall {
 
     /// Runs off the main actor. The injected runner keeps tests entirely local.
     public static func run(destination: String, collectorPath: String, localCollectorPath: String,
-                           runner: Runner = { try CommandRunner.run($0.executable, arguments: $0.arguments, timeout: $0.timeout, maxBytes: $0.maxBytes) },
+                           runner: Runner? = nil,
                            progress: Progress = { _ in }) throws -> RemoteInstallResult {
         guard RemoteCommand.isValidDestination(destination), RemoteCommand.isValidCollectorPath(collectorPath),
               localCollectorPath.hasPrefix("/"), !localCollectorPath.contains("\0") else {
             throw RunnerError.failed("Use an SSH alias or user@host and an absolute or ~/ collector file path, without shell commands or .. components.")
         }
+        let execute = runner ?? {
+            try CommandRunner.run($0.executable, arguments: $0.arguments, timeout: $0.timeout, maxBytes: $0.maxBytes)
+        }
+        // Use a short, owner-private socket for this transaction only; preserve the user's SSH configuration.
+        let socketDirectory: URL? = runner == nil ? try? makeSocketDirectory() : nil
+        let connection = socketDirectory.map {
+            ["-oControlMaster=auto", "-oControlPersist=30", "-oControlPath=" + $0.appendingPathComponent("socket").path]
+        } ?? []
+        defer {
+            if let socketDirectory {
+                let arguments = RemoteCommand.sshArguments(destination: destination, command: "")
+                _ = try? execute(RemoteInstallCommand(executable: "/usr/bin/ssh",
+                                arguments: connection + ["-O", "exit"] + Array(arguments.dropLast()),
+                                timeout: 3, maxBytes: 4096))
+                try? FileManager.default.removeItem(at: socketDirectory)
+            }
+        }
         func ssh(_ command: String, maxBytes: Int = 64 * 1024, timeout: TimeInterval = 20) throws -> Data {
-            try runner(RemoteInstallCommand(executable: "/usr/bin/ssh", arguments: RemoteCommand.sshArguments(destination: destination, command: command), timeout: timeout, maxBytes: maxBytes))
+            try execute(RemoteInstallCommand(executable: "/usr/bin/ssh",
+                        arguments: connection + RemoteCommand.sshArguments(destination: destination, command: command),
+                        timeout: timeout, maxBytes: maxBytes))
         }
         progress("Checking SSH and Python 3.10 or later…")
         let probe = try JSONDecoder().decode(PythonDiscovery.Probe.self, from: ssh(PythonDiscovery.probeCommand))
@@ -56,7 +75,7 @@ public enum RemoteInstall {
             _ = try ssh(python(prepareScript, [path, staging]))
             progress("Copying the bundled collector over SCP…")
             let remoteFile = RemoteCommand.scpDestination(destination) + ":" + RemoteCommand.shellQuote(stagedCollector)
-            _ = try runner(RemoteInstallCommand(executable: "/usr/bin/scp", arguments: [
+            _ = try execute(RemoteInstallCommand(executable: "/usr/bin/scp", arguments: connection + [
                 "-B", "-O", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes", "-oConnectTimeout=7",
                 "-oServerAliveInterval=3", "-oServerAliveCountMax=2", "--", localCollectorPath, remoteFile
             ], timeout: 45, maxBytes: 64 * 1024))
@@ -122,6 +141,13 @@ public enum RemoteInstall {
             lock.close()
             raise
     """
+
+    private static func makeSocketDirectory() throws -> URL {
+        let directory = URL(fileURLWithPath: "/private/tmp/fleetbridge-ssh-" + UUID().uuidString.prefix(16), isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        return directory
+    }
 
     // Only explicit install operations occur here; provider hook configuration and collector state are preserved.
     private static let prepareScript = lockScript + "\n" + """

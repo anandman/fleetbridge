@@ -50,8 +50,10 @@ class GoalStatusTests(unittest.TestCase):
 
     def test_marker_overrides_done_but_preserves_real_input_attention(self):
         self.assertEqual(self.command().returncode, 0)
-        for name, expected in (('Stop', 'blocked'), ('PermissionRequest', 'needsAttention'), ('Stop', 'blocked')):
-            agent.ingest_hook('codex', {'session_id': 'fixture', 'hook_event_name': name},
+        for name, fields, expected in (('Stop', {}, 'blocked'),
+                                       ('PreToolUse', {'tool_name': 'request_user_input'}, 'needsAttention'),
+                                       ('Stop', {}, 'blocked')):
+            agent.ingest_hook('codex', {'session_id': 'fixture', 'hook_event_name': name, **fields},
                               self.root, self.state, NOW)
             self.assertEqual(self.sessions()[0]['state'], expected)
 
@@ -85,7 +87,7 @@ class GoalStatusTests(unittest.TestCase):
 
     def test_old_real_input_wait_on_blocked_goal_remains_visible_after_retention_cutoff(self):
         self.assertEqual(self.command().returncode, 0)
-        agent.ingest_hook('codex', {'session_id': 'fixture', 'hook_event_name': 'PermissionRequest'},
+        agent.ingest_hook('codex', {'session_id': 'fixture', 'hook_event_name': 'PreToolUse', 'tool_name': 'request_user_input'},
                           self.root, self.state, NOW)
         sessions = self.sessions(NOW + timedelta(days=30))
         self.assertEqual([(s['id'], s['state']) for s in sessions], [('fixture', 'needsAttention')])
@@ -119,7 +121,7 @@ class GoalStatusTests(unittest.TestCase):
 
     def test_goal_knowledge_stays_explicit_during_input_wait_and_after_clear(self):
         self.assertEqual(self.command().returncode, 0)
-        agent.ingest_hook('codex', {'session_id': 'fixture', 'hook_event_name': 'PermissionRequest'},
+        agent.ingest_hook('codex', {'session_id': 'fixture', 'hook_event_name': 'PreToolUse', 'tool_name': 'request_user_input'},
                           self.root, self.state, NOW)
         session = self.sessions()[0]
         self.assertEqual((session['state'], session.get('goalBlocked')), ('needsAttention', True))
@@ -139,7 +141,7 @@ class GoalStatusTests(unittest.TestCase):
 
     def test_positive_old_blocked_goal_retains_real_wait_despite_unrelated_corrupt_marker(self):
         self.assertEqual(self.command().returncode, 0)
-        agent.ingest_hook('codex', {'session_id': 'fixture', 'hook_event_name': 'PermissionRequest'},
+        agent.ingest_hook('codex', {'session_id': 'fixture', 'hook_event_name': 'PreToolUse', 'tool_name': 'request_user_input'},
                           self.root, self.state, NOW)
         (self.state / 'goals/broken.json').write_text('{')
         snapshot = agent.make_snapshot(self.root, self.state, NOW + timedelta(days=30))

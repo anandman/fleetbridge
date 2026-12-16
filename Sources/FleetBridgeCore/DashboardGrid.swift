@@ -50,7 +50,7 @@ public enum DashboardGrid {
         case .calendar: return normalizedFrame(x: 784, y: 336, width: 480, height: 176)
         case .weather: return normalizedFrame(x: 16, y: 528, width: 352, height: 128)
         case .system: return normalizedFrame(x: 384, y: 528, width: 880, height: 128)
-        case .clock: return nil
+        case .clock, .usage: return nil
         }
     }
 
@@ -61,7 +61,7 @@ public enum DashboardGrid {
         case .calendar: return WidgetFrame(x: 0.625, y: 0.49, width: 0.36, height: 0.255)
         case .weather: return WidgetFrame(x: 0.018, y: 0.78, width: 0.27, height: 0.195)
         case .system: return WidgetFrame(x: 0.305, y: 0.78, width: 0.68, height: 0.195)
-        case .clock: return nil
+        case .clock, .usage: return nil
         }
     }
 }

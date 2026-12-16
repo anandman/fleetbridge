@@ -29,6 +29,38 @@ import FleetBridgeCore
         XCTAssertTrue(AgentAlertEvents.transitions(from: first, to: waiting, at: start.addingTimeInterval(150)).isEmpty)
     }
 
+    func testCodexApprovalAlertsOnlyWhileConfirmedWaitIsCurrent() throws {
+        let engine = AgentStateEngine()
+        try engine.ingest(feeds(.working, at: 0), at: start)
+        let initial = engine.snapshot
+        let reviewing = start.addingTimeInterval(8)
+        try engine.ingest(feeds(.working, at: 8), at: reviewing)
+        let review = engine.snapshot
+        XCTAssertTrue(AgentAlertEvents.transitions(from: initial, to: review, at: reviewing).isEmpty)
+
+        let waiting = start.addingTimeInterval(16)
+        var approval = try XCTUnwrap(feeds(.needsAttention, at: 16)["local"])
+        approval.snapshot?.sessions[0].activity = "Approval needed"
+        try engine.ingest(["local": approval], at: waiting)
+        let pending = engine.snapshot
+        let event = try XCTUnwrap(AgentAlertEvents.transitions(from: review, to: pending, at: waiting).first)
+        let view = try XCTUnwrap(engine.state.configuration.views.first)
+        let row = try XCTUnwrap(AgentAlertEvents.visibleRow(event, in: view, snapshot: pending, at: waiting))
+        XCTAssertEqual(event.kind, .needsYou)
+        XCTAssertEqual(AgentAlertEvents.preview(kind: event.kind, row: row).status, "Waiting for approval")
+
+        let stillWaiting = start.addingTimeInterval(24)
+        approval.snapshot?.generatedAt = stillWaiting
+        try engine.ingest(["local": approval], at: stillWaiting)
+        XCTAssertTrue(AgentAlertEvents.transitions(from: pending, to: engine.snapshot, at: stillWaiting).isEmpty)
+
+        let done = start.addingTimeInterval(32)
+        let beforeCompletion = engine.snapshot
+        try engine.ingest(feeds(.finished, at: 32), at: done)
+        XCTAssertNil(AgentAlertEvents.visibleRow(event, in: view, snapshot: engine.snapshot, at: done))
+        XCTAssertEqual(AgentAlertEvents.transitions(from: beforeCompletion, to: engine.snapshot, at: done).map(\.kind), [.done])
+    }
+
     func testDisconnectedAndBackdatedUpdatesDoNotAlert() throws {
         let engine = AgentStateEngine()
         try engine.ingest(feeds(.working, at: 0), at: start)

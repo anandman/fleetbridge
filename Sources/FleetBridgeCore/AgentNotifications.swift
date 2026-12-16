@@ -14,18 +14,20 @@ public struct AgentNotificationOptions: Codable, Equatable, Sendable {
     public let viewID: UUID
     public let needsYou: Bool
     public let done: Bool
+    public let decisions: Bool?
 
-    public init(deviceToken: String, environment: AgentPushEnvironment, viewID: UUID, needsYou: Bool, done: Bool) {
+    public init(deviceToken: String, environment: AgentPushEnvironment, viewID: UUID, needsYou: Bool, done: Bool, decisions: Bool? = nil) {
         self.deviceToken = deviceToken.lowercased()
         self.environment = environment
         self.viewID = viewID
         self.needsYou = needsYou
         self.done = done
+        self.decisions = decisions
     }
 
     public var valid: Bool {
         let bytes = deviceToken.utf8
-        return (needsYou || done) && (2...512).contains(bytes.count) && bytes.count.isMultiple(of: 2)
+        return (needsYou || done || decisions == true) && (2...512).contains(bytes.count) && bytes.count.isMultiple(of: 2)
             && bytes.allSatisfy { (48...57).contains($0) || (65...70).contains($0) || (97...102).contains($0) }
     }
 

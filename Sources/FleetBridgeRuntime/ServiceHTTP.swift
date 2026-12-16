@@ -8,6 +8,15 @@ public struct ServiceHTTPRequest:Sendable {
     public let path:String
     public let headers:[String:String]
     public let body:Data
+    let supportsKeepAlive: Bool
+
+    init(method: String, path: String, headers: [String: String], body: Data, supportsKeepAlive: Bool = false) {
+        self.method = method
+        self.path = path
+        self.headers = headers
+        self.body = body
+        self.supportsKeepAlive = supportsKeepAlive
+    }
     var isMobileRexLookup: Bool {
         method == "POST" && ["/v1/rex-tab", "/wokintosh/v1/rex-tab"].contains(path)
     }
@@ -44,7 +53,10 @@ public struct ServiceHTTPRequest:Sendable {
         let body=Data(bytes[boundary.upperBound...])
         guard body.count<=length else {throw ServiceHTTPError(status:400,message:"Bad Request")}
         if body.count<length {return nil}
-        return Self(method:method,path:path,headers:headers,body:body)
+        let closes = headers["connection"]?.lowercased().split(separator: ",")
+            .contains { $0.trimmingCharacters(in: .whitespaces) == "close" } ?? false
+        return Self(method: method, path: path, headers: headers, body: body,
+                    supportsKeepAlive: first[2] == "HTTP/1.1" && !closes)
     }
 }
 
@@ -56,8 +68,9 @@ public struct ServiceHTTPResult:Sendable {
         self.status=status;self.message=message
         self.body=body ?? (try? JSONSerialization.data(withJSONObject:["error":message],options:.sortedKeys)) ?? Data()
     }
-    public func encoded(head:Bool=false)->Data {
-        let header="HTTP/1.1 \(status) \(message)\r\nContent-Type: application/json; charset=utf-8\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\nContent-Length: \(body.count)\r\n\r\n"
+    public func encoded(head: Bool = false, keepAlive: Bool = false) -> Data {
+        let mode = keepAlive ? "keep-alive" : "close"
+        let header="HTTP/1.1 \(status) \(message)\r\nContent-Type: application/json; charset=utf-8\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: \(mode)\r\nContent-Length: \(body.count)\r\n\r\n"
         return Data(header.utf8)+(head ? Data() : body)
     }
 }
@@ -77,6 +90,8 @@ public enum ServiceInterface:Sendable {case mobile,admin}
     var onNotificationRegistration: ((AgentNotificationRegistration, Date) throws -> AgentNotificationReceipt)?
     public var onMigration:((ServiceMigrationRequest)throws->Void)?
     var weatherService: WeatherService?
+    var usageFeed: (() throws -> Data)?
+    var giteaFeed: (() throws -> Data)?
     public init(engine:AgentStateEngine,interface:ServiceInterface,token:String) {self.engine=engine;self.interface=interface;self.token=token}
     public func respond(to request:ServiceHTTPRequest,at now:Date=Date())->ServiceHTTPResult {
         guard authorized(request) else {return reply(401,"Unauthorized")}
@@ -85,10 +100,22 @@ public enum ServiceInterface:Sendable {case mobile,admin}
             case .mobile:
                 if ["GET","HEAD"].contains(request.method),["/v1/widgets","/wokintosh/v1/widgets"].contains(request.path) {
                     guard engine.state.configuration.publishing.enabled else {return reply(503,"Publishing Unavailable")}
-                    return reply(200,"OK",try engine.feed(at:now).encoded())
+                    return reply(200,"OK",try engine.encodedFeed(at: now))
                 }
                 if ["GET", "HEAD"].contains(request.method), ["/v1/device-widgets", "/wokintosh/v1/device-widgets"].contains(request.path) {
                     return reply(200, "OK", try DeviceWidgetRouting.feed(in: engine.state, at: now).encoded())
+                }
+                if ["GET", "HEAD"].contains(request.method), ["/v1/gitea-issues", "/wokintosh/v1/gitea-issues"].contains(request.path) {
+                    guard engine.state.configuration.publishing.enabled, let giteaFeed else {
+                        return reply(503, "Publishing Unavailable")
+                    }
+                    return reply(200, "OK", try giteaFeed())
+                }
+                if ["GET", "HEAD"].contains(request.method), ["/v1/usage", "/wokintosh/v1/usage"].contains(request.path) {
+                    guard engine.state.configuration.publishing.enabled, let usageFeed else {
+                        return reply(503, "Publishing Unavailable")
+                    }
+                    return reply(200, "OK", try usageFeed())
                 }
                 if request.method == "POST", ["/v1/widget-refresh", "/wokintosh/v1/widget-refresh"].contains(request.path) {
                     guard request.body.count <= WidgetRefreshRegistration.maximumBytes else { return reply(413, "Request Too Large") }
@@ -121,9 +148,13 @@ public enum ServiceInterface:Sendable {case mobile,admin}
                 if request.method=="POST",["/v1/agent-actions","/wokintosh/v1/agent-actions"].contains(request.path) {
                     guard request.body.count<=16384 else {return reply(413,"Request Too Large")}
                     try engine.apply(AgentControlCommand.decode(request.body),at:now)
-                    return reply(200,"OK",try engine.feed(at:now).encoded())
+                    return reply(200,"OK",try engine.encodedFeed(at: now))
                 }
             case .admin:
+                if ["GET", "HEAD"].contains(request.method), request.path == "/v1/usage" {
+                    guard let usageFeed else { throw FleetBridgeError.unavailable }
+                    return reply(200, "OK", try usageFeed())
+                }
                 if ["GET", "HEAD"].contains(request.method), request.path == "/v1/weather" {
                     guard let weatherService else { throw FleetBridgeError.unavailable }
                     return reply(200, "OK", try JSONEncoder().encode(weatherService.readings()))

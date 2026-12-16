@@ -57,6 +57,18 @@ public enum AgentPushResult: Equatable, Sendable {
             collapseID: id.uuidString.lowercased()))
     }
 
+    func deliverDecision(_ sealed: String, token: String, environment: AgentPushEnvironment, at now: Date) async -> AgentPushResult {
+        let payload = [
+            "aps": ["alert": ["title": "Needs Anand", "body": "A decision is waiting."]],
+            GiteaDecisionRoute.payloadKey: sealed
+        ] as [String: Any]
+        guard let data = try? JSONSerialization.data(withJSONObject: payload),
+              let expiration = Int64(exactly: now.timeIntervalSince1970.rounded(.down) + 900) else { return .failed }
+        return await deliver(token: token, environment: environment, at: now, delivery: .init(
+            payload: data, type: "alert", topicSuffix: "", priority: "10", expiration: String(expiration),
+            collapseID: UUID().uuidString.lowercased()))
+    }
+
     public func refreshWidgets(token: String, environment: AgentPushEnvironment, at now: Date) async -> AgentPushResult {
         let expiration = now.timeIntervalSince1970.rounded(.down) + 180
         guard let until = Int64(exactly: expiration) else { return .failed }

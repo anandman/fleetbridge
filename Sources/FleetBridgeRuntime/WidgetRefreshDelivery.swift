@@ -179,21 +179,31 @@ import FleetBridgeMacTransport
         guard binding != nil, var next = store, next.binding == binding,
               snapshot.state.configuration.publishing.enabled else { return }
         prune(&next, at: now)
-        do { try save(next) } catch { return }
-        let enabled = next.subscriptions.compactMapValues(\.options)
-        guard !enabled.isEmpty else { return }
-        let kinds = Set(enabled.values.flatMap(\.kinds))
-        let fingerprints = WidgetRefreshContent.fingerprints(in: snapshot, kinds: kinds, at: now)
-        for (id, options) in enabled {
-            let reading = fingerprints.filter { options.kinds.contains($0.key) }
-            guard let previous = baseline[id] else { baseline[id] = reading; continue }
+        let eligible = next.subscriptions.compactMapValues(\.options).filter { id, options in
+            if baseline[id] == nil { return true }
             let due = next.subscriptions[id]?.lastAttempt.map { now.timeIntervalSince($0) >= Self.minimumInterval } ?? true
-            guard reading != previous, due, deliveries[id] == nil,
-                  sender.configured(for: options.environment) else { continue }
-            next.subscriptions[id]?.lastAttempt = now
-            do { try save(next) } catch { return }
-            baseline[id] = reading
-            let currentBinding = binding
+            return due && deliveries[id] == nil && sender.configured(for: options.environment)
+        }
+        let kinds = Set(eligible.values.flatMap(\.kinds))
+        if kinds.isEmpty {
+            try? save(next)
+            return
+        }
+        let fingerprints = WidgetRefreshContent.fingerprints(in: snapshot, kinds: kinds, at: now)
+        var outbound: [(UUID, WidgetRefreshOptions)] = []
+        var updatedBaseline = baseline
+        for (id, options) in eligible {
+            let reading = fingerprints.filter { options.kinds.contains($0.key) }
+            if let previous = baseline[id], reading != previous {
+                next.subscriptions[id]?.lastAttempt = now
+                outbound.append((id, options))
+            }
+            updatedBaseline[id] = reading
+        }
+        do { try save(next) } catch { return }
+        baseline = updatedBaseline
+        let currentBinding = binding
+        for (id, options) in outbound {
             deliveries[id] = Task { [weak self] in
                 await self?.deliver(options, to: id, binding: currentBinding, at: now)
             }

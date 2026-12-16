@@ -295,7 +295,7 @@ async = true
         config = agent.hook_install_config('codex', 'safe hook', {})
         labels = {name: groups[0]['hooks'][0]['statusMessage'] for name, groups in config['hooks'].items()}
         self.assertEqual(labels['Stop'], 'Wokintosh · Done')
-        self.assertEqual(labels['PermissionRequest'], 'Wokintosh · Needs permission')
+        self.assertEqual(labels['PermissionRequest'], 'Wokintosh · Checking permission')
         self.assertEqual(labels['UserPromptSubmit'], 'Wokintosh · Working')
         self.assertNotEqual(labels['SessionStart'], labels['Stop'])
 

@@ -6,6 +6,13 @@ import FleetBridgeMacTransport
 @MainActor public protocol ServiceLaunching {
     func start(plist:URL)throws
     func stop()throws
+    func startForInstallation(plist: URL) async throws
+    func stopForInstallation() async throws
+}
+
+public extension ServiceLaunching {
+    func startForInstallation(plist: URL) async throws { try start(plist: plist) }
+    func stopForInstallation() async throws { try stop() }
 }
 @MainActor public struct LaunchctlService:ServiceLaunching {
     public init() {}
@@ -21,6 +28,33 @@ import FleetBridgeMacTransport
             // be replaced merely because bootout failed.
             if (try? CommandRunner.run("/bin/launchctl",arguments:["print",domain+"/dev.fleetbridge.service"],timeout:5)) != nil {throw error}
         }
+    }
+
+    public func startForInstallation(plist: URL) async throws {
+        let domain = self.domain
+        try await Task.detached {
+            do {
+                _ = try await CommandRunner.runAsync("/bin/launchctl",
+                            arguments: ["bootstrap", domain, plist.path], timeout: 10, interactive: true)
+            } catch {
+                _ = try await CommandRunner.runAsync("/bin/launchctl",
+                            arguments: ["kickstart", domain + "/dev.fleetbridge.service"], timeout: 10, interactive: true)
+            }
+        }.value
+    }
+
+    public func stopForInstallation() async throws {
+        let job = domain + "/dev.fleetbridge.service"
+        // Cleanup and rollback must run even when the installer’s caller is cancelled.
+        try await Task.detached {
+            do {
+                _ = try await CommandRunner.runAsync("/bin/launchctl",
+                            arguments: ["bootout", job], timeout: 25, interactive: true)
+            } catch {
+                if (try? await CommandRunner.runAsync("/bin/launchctl",
+                            arguments: ["print", job], timeout: 5, interactive: true)) != nil { throw error }
+            }
+        }.value
     }
 }
 
@@ -86,7 +120,7 @@ import FleetBridgeMacTransport
         if let current,compare(current.manifest.version,bundled.manifest.version) != .orderedAscending {
             try current.validate(signature:verifySignature)
             if (try? await health(dataDirectory,current.manifest)) != true {
-                try writeLaunchAgent(current);try launcher.start(plist:launchAgentURL);try await waitForHealth(current.manifest)
+                try writeLaunchAgent(current);try await launcher.startForInstallation(plist: launchAgentURL);try await waitForHealth(current.manifest)
             }
             return current
         }
@@ -110,10 +144,10 @@ import FleetBridgeMacTransport
         try ServicePrivateFiles.prepareDirectory(dataDirectory)
         let oldPlist=try readLaunchAgent()
         let oldMarker=try ServicePrivateFiles.read(root.appendingPathComponent("installed.json"),maximumBytes:16384)
-        try launcher.stop()
+        try await launcher.stopForInstallation()
         do {
             try writeLaunchAgent(candidate)
-            try launcher.start(plist:launchAgentURL);try await waitForHealth(candidate.manifest)
+            try await launcher.startForInstallation(plist: launchAgentURL);try await waitForHealth(candidate.manifest)
             try ServicePrivateFiles.write(JSONEncoder().encode(candidate.manifest),to:root.appendingPathComponent("installed.json"),maximumBytes:16384)
             return candidate
         } catch {
@@ -121,11 +155,11 @@ import FleetBridgeMacTransport
             // Preserve live data even if a candidate got far enough to mutate
             // it. Roll back executables/launch metadata only.
             do {
-                try launcher.stop()
+                try await launcher.stopForInstallation()
                 if let oldPlist {try writeLaunchBytes(oldPlist)} else {try? FileManager.default.removeItem(at:launchAgentURL)}
                 if let oldMarker {try ServicePrivateFiles.write(oldMarker,to:root.appendingPathComponent("installed.json"),maximumBytes:16384)}
                 else {try? FileManager.default.removeItem(at:root.appendingPathComponent("installed.json"))}
-                if oldPlist != nil {try launcher.start(plist:launchAgentURL)}
+                if oldPlist != nil {try await launcher.startForInstallation(plist: launchAgentURL)}
             } catch {throw FleetBridgeError.unavailable}
             throw failure
         }

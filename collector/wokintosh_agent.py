@@ -6,6 +6,7 @@ import binascii
 import copy
 import fcntl
 import hashlib
+import heapq
 import json
 import math
 import os
@@ -30,7 +31,7 @@ from datetime import datetime, timezone, timedelta
 from contextlib import contextmanager
 from urllib.parse import urlsplit, parse_qsl, quote, unquote
 
-COLLECTOR_VERSION = '2.1.12'
+COLLECTOR_VERSION = '2.1.19'
 MAX_COLLECTOR_BYTES = 1024 * 1024
 
 MAX_LOG_BYTES = 2 * 1024 * 1024
@@ -178,6 +179,55 @@ def discover_antigravity(home, now):
         except OSError:
             continue
     return result
+
+
+def apply_antigravity_titles(home, rows):
+    """Use only saved title metadata for already-discovered conversation UUIDs."""
+    if sqlite3 is None:
+        return
+    by_id = {row['id']: row for row in rows if row['provider'] == 'antigravity' and canonical_thread_id(row['id'])}
+    if not by_id:
+        return
+    identities = sorted(by_id, key=lambda identity: by_id[identity]['updatedAt'], reverse=True)[:2 * MAX_PROVIDER_SESSIONS]
+    placeholders = ','.join('?' for _ in identities)
+    titles = {}
+    for flavor in ('antigravity-cli', 'antigravity'):
+        database = home / '.gemini' / flavor / 'conversation_summaries.db'
+        if not safe_home_path(database, home) or not database.is_file():
+            continue
+        connection = None
+        try:
+            deadline = time.monotonic() + 0.12
+            # Read committed WAL updates so a live rename shows up on the next snapshot.
+            connection = sqlite3.connect(database.as_uri() + '?mode=ro', uri=True, timeout=0.03, isolation_level=None)
+            connection.set_progress_handler(lambda: time.monotonic() >= deadline, 512)
+            connection.execute('PRAGMA query_only=ON')
+            connection.execute('PRAGMA trusted_schema=OFF')
+            connection.execute('BEGIN')
+            if connection.execute("SELECT type FROM sqlite_master WHERE name='conversation_summaries'").fetchone() != ('table',):
+                continue
+            saved = connection.execute(f"""SELECT conversation_id, title,
+                CASE WHEN typeof(last_modified_time)='text' AND length(last_modified_time)<=64 THEN last_modified_time END
+                FROM conversation_summaries
+                WHERE conversation_id IN ({placeholders}) AND typeof(title)='text'
+                AND length(CAST(title AS BLOB)) BETWEEN 1 AND 4096 LIMIT ?""",
+                (*identities, len(identities) + 1)).fetchall()
+            if len(saved) > len(identities):
+                continue
+            for identity, title, modified in saved:
+                title = clean(title, 90)
+                if not title.isprintable() or title.casefold() in ('untitled', '(untitled)'):
+                    continue
+                date = parse_time(modified, datetime.min.replace(tzinfo=timezone.utc))
+                if identity not in titles or date > titles[identity][0]:
+                    titles[identity] = (date, title)
+        except (OSError, ValueError, sqlite3.Error):
+            continue
+        finally:
+            if connection is not None:
+                connection.close()
+    for identity, (_, title) in titles.items():
+        by_id[identity]['title'] = title
 
 
 def explicit_https_url(value, provider=None, identity=None):
@@ -918,14 +968,18 @@ def bounded_process_output(command, deadline, env=None):
     return None
 
 
-def rex_json(command, deadline):
+def rex_output(command, deadline, timeout='400ms'):
     rex = rex_executable()
     if not rex:
         return None
     # Observe the local server without inheriting a caller's server or pane.
     env = {key: value for key, value in os.environ.items() if not key.startswith('REX_')}
-    payload = bounded_process_output([rex, '--autostart=false', '--timeout=400ms', *command],
-                                     deadline, env)
+    return bounded_process_output([rex, '--autostart=false', '--timeout=' + timeout, *command],
+                                  deadline, env)
+
+
+def rex_json(command, deadline):
+    payload = rex_output(command, deadline)
     try:
         value = json.loads(payload) if payload is not None else None
         return value if isinstance(value, dict) else None
@@ -1283,7 +1337,8 @@ def apply_osc7501(session, root, children, now, previous):
     provider_state = (background or {}).get('foregroundState', session['state'])
     if session.get('_staleWorking'):
         provider_state = 'working'
-    if session['state'] == 'blocked' or at < parse_time(previous.get('rootAt'), at):
+    codex_permission = session['provider'] == 'codex' and state == 'blocked' and kind == 'permission'
+    if (session['state'] == 'blocked' and not codex_permission) or at < parse_time(previous.get('rootAt'), at):
         return previous
 
     prior_done = parse_time(previous.get('doneAt'), None)
@@ -1308,6 +1363,8 @@ def apply_osc7501(session, root, children, now, previous):
                 at = current
         elif agrees_on_work:
             at = max(at, current)
+        elif codex_permission:
+            activity = 'Approval needed'
         elif state == 'blocked':
             activity = {'permission': 'Needs permission', 'auth': 'Sign-in needed'}.get(kind, activity)
         session.update(state=foreground, activity=activity, updatedAt=stamp(at), _osc7501Foreground=True)
@@ -1443,8 +1500,8 @@ def session_open_urls(session):
     return None
 
 
-def mobile_rex_tab(home, state_dir, now, provider, identity, expected_host):
-    # A tab URL has no pane selector. Only return an exact, unambiguous target.
+def verified_rex_pane(home, state_dir, now, provider, identity, expected_host, *, single_pane=False):
+    """Resolve the live pane on the verified collector host."""
     def matches_host():
         saved_host = bounded_text(state_dir / 'host-id', 80)
         return saved_host is not None and canonical_thread_id(saved_host.strip()) == expected_host
@@ -1468,14 +1525,44 @@ def mobile_rex_tab(home, state_dir, now, provider, identity, expected_host):
     window = rex_object_id(matches[0].get('window_id'), 'window')
     if not window or any(not rex_object_id(pane.get('window_id'), 'window') for pane in panes):
         return None
-    if sum(pane.get('window_id') == window for pane in panes) != 1:
+    if single_pane and sum(pane.get('window_id') == window for pane in panes) != 1:
         return None
     process = rex_json(['block', 'call', '-b', target['blockID'], 'process'], deadline) or {}
     foreground = process.get('foreground') or {}
     if (not isinstance(foreground, dict) or foreground.get('pid') != target['foregroundPID'] or
             foreground.get('user_id') != os.getuid() or not matches_host()):
         return None
-    return window
+    return window, target['blockID']
+
+
+def mobile_rex_tab(home, state_dir, now, provider, identity, expected_host):
+    # A tab URL has no pane selector.
+    pane = verified_rex_pane(home, state_dir, now, provider, identity, expected_host, single_pane=True)
+    return pane[0] if pane else None
+
+
+def set_rex_unread(home, state_dir, now, provider, identity, expected_host, client_label, unread):
+    if not client_label or len(client_label.encode()) > 180 or not client_label.isprintable():
+        return False
+    result = rex_json(['client', 'ls', '--json'], time.monotonic() + 1.0) or {}
+    clients = result.get('clients')
+    if not isinstance(clients, list) or len(clients) > 128:
+        return False
+    matches = []
+    for client in clients:
+        info = client.get('info') if isinstance(client, dict) else None
+        if (isinstance(info, dict) and info.get('kind') == 'app' and info.get('platform') == 'macos' and
+                info.get('label') == client_label):
+            matches.append(rex_object_id(client.get('client_id'), 'client'))
+    if len(matches) != 1 or matches[0] is None:
+        return False
+    pane = verified_rex_pane(home, state_dir, now, provider, identity, expected_host)
+    if not pane:
+        return False
+    window, block = pane
+    return rex_output(['-C', matches[0], 'do', 'client.tab.unread', 'window_id=' + window,
+                       'block_id=' + block, 'unread=' + str(unread).lower()],
+                      time.monotonic() + 2.5, timeout='2s') is not None
 
 
 def records(path):
@@ -1880,8 +1967,10 @@ def read_codex(path, now, title_index=None, previous_background=None):
                 transitions = {'task_started': ('working', 'Working'),
                                'task_complete': ('finished', 'Turn completed'),
                                'turn_aborted': ('idle', 'Interrupted'),
-                               'approval_request': ('needsAttention', 'Approval needed'),
+                               'approval_request': ('working', 'Working'),
                                'request_user_input': ('needsAttention', 'Input needed')}
+                if event == 'approval_request' and (pending_input or unmatched_input):
+                    continue
                 if event in transitions:
                     observed_activity = True
                     lifecycle_seen = True
@@ -2143,7 +2232,12 @@ def apply_hook_state(session, event, now):
     if name in ('UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'PostToolUseFailure', 'SubagentStart'):
         state, activity = 'working', 'Working'
     elif name == 'PermissionRequest':
-        state, activity = 'needsAttention', 'Approval needed'
+        if result['provider'] == 'codex':
+            # Codex runs the hook before routing to automatic or human review.
+            # The exact live terminal reports when a human prompt is pending.
+            state, activity = 'working', 'Working'
+        else:
+            state, activity = 'needsAttention', 'Approval needed'
     elif name == 'Notification' and event.get('notification_type') in ('permission_prompt', 'elicitation_dialog'):
         state, activity = 'needsAttention', 'Input needed'
     elif name in ('Stop', 'SessionEnd', 'SubagentStop'):
@@ -2177,7 +2271,7 @@ def apply_hook_state(session, event, now):
         for task in valid_tasks:
             status = {'running':'running','pending':'running','completed':'completed','failed':'failed','killed':'cancelled','cancelled':'cancelled'}.get(task['status'], 'unknown')
             observe_background_task(background, task['id'], task.get('type'), status, now, task.get('description'))
-        if background['tasks'] or background.get('incomplete') or complete:
+        if previous or background['tasks'] or background.get('incomplete') or complete:
             result['background'] = background
     return result
 
@@ -2508,6 +2602,12 @@ def valid_session(value, provider=None):
             return None
         result['_hookEvents'] = [{key: event[key] for key in HOOK_EVENT_FIELDS if key in event}
                                  for event in events]
+    if result['provider'] == 'codex' and result['state'] == 'needsAttention' and result['activity'] == 'Approval needed':
+        # Older provider summaries mistook pre-review observations for a prompt.
+        # Verified OSC state is overlaid later and isn't stored in these summaries.
+        result.update(state='working', activity='Working')
+        if background and background['foregroundState'] == 'needsAttention':
+            background['foregroundState'] = 'working'
     return normalize_claude_hook_summary(result)
 
 
@@ -2526,7 +2626,7 @@ def load_parse_cache(path):
         return {}
 
 
-def save_parse_cache(path, entries):
+def save_parse_cache(path, entries, previous=None):
     # Store only this poll's bounded discovery set, dropping deleted/old transcript entries.
     bounded = {}
     size = 64
@@ -2535,6 +2635,8 @@ def save_parse_cache(path, entries):
         if size > MAX_CACHE_BYTES - 1024:
             break
         bounded[key] = entry
+    if bounded == previous:
+        return
     try:
         atomic_json(path, {'version': CACHE_VERSION, 'entries': bounded})
     except OSError:
@@ -2957,6 +3059,169 @@ def private_source_json(path, limit, directory=None):
         return value if isinstance(value, dict) else None
     except (OSError, ValueError, TypeError, OverflowError, RecursionError):
         return None
+
+
+def codexbar_executable(home):
+    if platform.system() == 'Darwin':
+        for directory in (Path('/Applications'), home / 'Applications'):
+            candidate = directory / 'CodexBar.app/Contents/Helpers/CodexBarCLI'
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return str(candidate)
+    return shutil.which('codexbar')
+
+
+def codexbar_windows(row, provider, now):
+    def epoch(value, upper):
+        date = parse_time(value, None)
+        return date.timestamp() if date and 0 < date.timestamp() <= upper else None
+
+    def percentage(value):
+        return value if type(value) in (float, int) and 0 <= value <= 100 else None
+
+    observed = epoch(row.get('updatedAt'), now.timestamp() + 60)
+    raw = row.get('windows')
+    windows = []
+    if isinstance(raw, list) and observed is not None:
+        for window in raw[:24]:
+            if not isinstance(window, dict) or window.get('idle') is True:
+                continue
+            kind, label = window.get('kind'), window.get('label')
+            if not isinstance(kind, str) or not re.fullmatch(r'[a-zA-Z0-9_-]{1,80}', kind):
+                continue
+            if provider == 'antigravity' and kind == 'antigravity-offline-conversations':
+                continue
+            if not isinstance(label, str) or not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9 .()+/_-]{0,63}', label):
+                label = kind.replace('-', ' ').replace('_', ' ')
+            minutes = window.get('windowMinutes')
+            if type(minutes) is not int or not 1 <= minutes <= 527040:
+                minutes = None
+            if kind == 'session' and (minutes == 300 or (minutes is None and provider in ('claude', 'codex') and label.lower() == 'session')):
+                label = '5-hour'
+            remaining = None
+            if window.get('usageKnown') is not False:
+                remaining = percentage(window.get('remainingPercent'))
+                used = window.get('usedPercent')
+                if remaining is None and type(used) in (float, int) and 0 <= used < float('inf'):
+                    remaining = max(0, 100 - used)
+            reset = epoch(window.get('resetAt'), now.timestamp() + 366 * 86400)
+            if remaining is not None or reset is not None:
+                windows.append(dict(kind=kind, label=label[:64], remaining=remaining, resetsAt=reset,
+                                    windowMinutes=minutes))
+    return observed, windows
+
+
+def antigravity_cache_windows(standard, extra):
+    families = {}
+    for window in extra:
+        kind = window['kind']
+        if isinstance(kind, str) and kind.startswith('antigravity-quota-summary-'):
+            family = re.sub(r'-(?:5h|weekly)$', '', kind)
+            families.setdefault(family, []).append(window)
+    if not families:
+        return standard + extra
+
+    # CodexBar uses the standard slots as menu-bar aliases for these same quota buckets.
+    idle = [lanes for lanes in families.values() if all(
+        window['usageKnown'] and type(window['usedPercent']) in (int, float) and window['usedPercent'] == 0
+        for window in lanes)]
+    if len(idle) < len(families):
+        for lanes in idle:
+            for window in lanes:
+                window['idle'] = True
+    return extra
+
+
+def codexbar_app_windows(home, now):
+    """Read CodexBar's opt-in, same-user CLI quota cache from the running app."""
+    directory = home / 'Library/Application Support/CodexBar/CLIUsageCache'
+    try:
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            info = os.fstat(fd)
+            cache = private_source_json('usage.json', 256 * 1024, directory=fd) if (
+                info.st_uid == os.getuid() and not info.st_mode & 0o077) else None
+        finally:
+            os.close(fd)
+    except OSError:
+        return {}
+    entries = (cache or {}).get('entries')
+    if not isinstance(entries, list) or len(entries) > 128:
+        return {}
+    cached = {}
+    for entry in entries:
+        if not isinstance(entry, dict) or not isinstance(entry.get('provider'), str):
+            continue
+        usage = entry.get('usage')
+        if not isinstance(usage, dict):
+            continue
+        observed = parse_time(usage.get('updatedAt'), None)
+        if not observed or not 0 <= (now - observed).total_seconds() <= 3600:
+            continue
+        standard = []
+        extra_windows = []
+
+        def append_window(target, window, kind, label, usage_known=True):
+            if isinstance(window, dict) and window.get('isSyntheticPlaceholder') is not True:
+                target.append(dict(kind=kind, label=label, usedPercent=window.get('usedPercent'),
+                                   windowMinutes=window.get('windowMinutes'), resetAt=window.get('resetsAt'),
+                                   usageKnown=usage_known and window.get('usageKnown') is not False))
+        for field, kind, default in (('primary', 'session', 'Session'), ('secondary', 'weekly', 'Weekly'),
+                                     ('tertiary', 'tertiary', 'Additional quota')):
+            window = usage.get(field)
+            if isinstance(window, dict):
+                append_window(standard, window, kind, window.get('title') or default)
+        extras = usage.get('extraRateWindows')
+        if isinstance(extras, list):
+            for extra in extras[:24]:
+                if isinstance(extra, dict):
+                    append_window(extra_windows, extra.get('window'), extra.get('id'), extra.get('title'),
+                                  usage_known=extra.get('usageKnown') is not False)
+        provider = entry['provider']
+        windows = (antigravity_cache_windows(standard, extra_windows) if provider == 'antigravity'
+                   else standard + extra_windows)
+        if windows:
+            cached[provider] = dict(updatedAt=usage['updatedAt'], windows=windows)
+    return cached
+
+
+def codexbar_usage(home, state_dir, now):
+    setting = None if state_dir.is_symlink() else private_source_json(state_dir / 'codexbar-usage.json', 256)
+    if not setting or setting.get('enabled') is not True:
+        return {'status': 'disabled', 'providers': []}
+    exe = codexbar_executable(home)
+    if exe is None:
+        return {'status': 'unavailable', 'providers': []}
+    payload = bounded_process_output([exe, 'dashboard', '--identity', 'redacted', '--no-cost', '--timeout', '15'],
+                                     time.monotonic() + 17)
+    try:
+        data = json.loads(payload) if payload else None
+    except (ValueError, RecursionError):
+        data = None
+    if not isinstance(data, dict) or data.get('schemaVersion') != 1 or not isinstance(data.get('providers'), list):
+        return {'status': 'unavailable', 'providers': []}
+    providers = {}
+    app_windows = codexbar_app_windows(home, now) if platform.system() == 'Darwin' else {}
+    for row in data['providers'][:128]:
+        if not isinstance(row, dict) or row.get('enabled') is not True:
+            continue
+        provider = row.get('id')
+        if not isinstance(provider, str) or not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,47}', provider):
+            continue
+        observed, windows = codexbar_windows(row, provider, now)
+        unavailable = row.get('error') is not None or (provider == 'antigravity' and not windows)
+        if not windows and unavailable and provider in app_windows:
+            observed, windows = codexbar_windows(app_windows[provider], provider, now)
+            unavailable = not windows
+        if not windows and not unavailable:
+            continue
+        name = row.get('name')
+        if not isinstance(name, str) or not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9 .()+/_-]{0,63}', name):
+            name = provider
+        providers[provider] = dict(provider=provider, name=name, observedAt=observed, windows=windows,
+                                   unavailable=unavailable)
+        if len(providers) >= 24:
+            break
+    return {'status': 'ready', 'providers': list(providers.values())}
 
 
 def source_version_one(value):
@@ -3672,6 +3937,18 @@ def merge_helper_background(sessions, now):
         visit(key, set())
 
 
+def recent_transcripts(directory, cutoff):
+    def files():
+        for path in directory.rglob('*.jsonl'):
+            try:
+                info = path.stat()
+            except FileNotFoundError:
+                continue
+            if stat.S_ISREG(info.st_mode) and info.st_mtime >= cutoff:
+                yield path, info
+    return heapq.nlargest(256, files(), key=lambda entry: entry[1].st_mtime_ns)
+
+
 def make_snapshot(home, state_dir, now, host_name=None, diagnostics=False, rex_lookup=None, local_sources=False):
     state_dir.mkdir(parents=True, exist_ok=True)
     title_index = {}
@@ -3694,25 +3971,21 @@ def make_snapshot(home, state_dir, now, host_name=None, diagnostics=False, rex_l
     cached = load_parse_cache(state_dir / 'parse-cache.json')
     next_cache = {}
     liveness_budget = 1.0
-    title_revision = hashlib.sha256(json.dumps(title_index, sort_keys=True).encode()).hexdigest()
+    cutoff = (now - timedelta(days=7)).timestamp()
     for provider, directory, parser in (
-        ('codex', home / '.codex/sessions', lambda p, previous: read_codex(p, now, title_index, previous)),
+        ('codex', home / '.codex/sessions', lambda p, previous: read_codex(p, now, previous_background=previous)),
         ('claude', home / '.claude/projects', lambda p, previous: read_claude(p, now, previous))):
         if not directory.is_dir():
             continue
         try:
-            paths = sorted(directory.rglob('*.jsonl'), key=lambda p:p.stat().st_mtime, reverse=True)[:256]
+            paths = recent_transcripts(directory, cutoff)
         except OSError:
             errors.append(f'{provider}: session directory unavailable')
             continue
-        for path in paths:
+        for path, info in paths:
             try:
-                info = path.stat()
-                if info.st_mtime < (now-timedelta(days=7)).timestamp():
-                    continue
                 key_hash = hashlib.sha256((provider + '\0' + str(path)).encode()).hexdigest()
-                fingerprint = [info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_ino,
-                               title_revision if provider == 'codex' else '']
+                fingerprint = [info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_ino, 'title-overlay-v1']
                 if provider == 'codex':
                     # Reparse old helper metadata while retaining cached background evidence.
                     fingerprint.append('helper-purpose-v1')
@@ -3723,9 +3996,10 @@ def make_snapshot(home, state_dir, now, host_name=None, diagnostics=False, rex_l
                         info_meta = metadata[1]
                         fingerprint.extend([info_meta.st_ino, info_meta.st_mtime_ns, info_meta.st_ctime_ns, info_meta.st_size])
                 entry = cached.get(key_hash)
-                previous = (entry.get('session') or {}).get('background') if isinstance(entry, dict) else None
+                previous_session = valid_session(entry.get('session'), provider) if isinstance(entry, dict) else None
+                previous = (previous_session or {}).get('background')
                 if isinstance(entry, dict) and 'session' in entry and entry.get('fingerprint') == fingerprint:
-                    session = valid_session(entry.get('session'), provider)
+                    session = previous_session
                     # A cached null is a deliberate negative parse result.
                     if session is None and entry.get('session') is not None:
                         session = parser(path, previous)
@@ -3740,6 +4014,7 @@ def make_snapshot(home, state_dir, now, host_name=None, diagnostics=False, rex_l
                     transcript_paths[key] = path
                     transcript_identities.add(key)
                     if provider == 'codex':
+                        session['title'] = title_index.get(session['id']) or session['title']
                         known_rollouts[str(path)] = None if session.get('isHelper') else session['id']
                     if key not in sessions or session['updatedAt'] > sessions[key]['updatedAt']:
                         sessions[key] = dict(session, _statusSource='providerTranscript')
@@ -3848,7 +4123,7 @@ def make_snapshot(home, state_dir, now, host_name=None, diagnostics=False, rex_l
         current = sessions.get((parsed['provider'], parsed['id'])) if parsed else None
         if current and current.get('background'):
             parsed['background'] = copy.deepcopy(current['background'])
-    save_parse_cache(state_dir / 'parse-cache.json', next_cache)
+    save_parse_cache(state_dir / 'parse-cache.json', next_cache, cached)
     merge_helper_background(sessions, now)
     for key, path in transcript_paths.items():
         if key[0] == 'claude':
@@ -3887,6 +4162,7 @@ def make_snapshot(home, state_dir, now, host_name=None, diagnostics=False, rex_l
               if (goal_identities is not None and (s['provider'], s['id']) in goal_identities) or
                  s.get('goalBlocked') is True or s['state'] == 'blocked' or
                  (now-parse_time(s['updatedAt'], now)).total_seconds() < 7*86400]
+    apply_antigravity_titles(home, recent)
     snapshot = {'schemaVersion': 1, 'host': {'id': host_identity(state_dir), 'name': clean(host_name or socket.gethostname().split('.')[0]), 'platform': 'macos' if platform.system() == 'Darwin' else platform.system().lower()},
                 'generatedAt': stamp(now), 'sessions': recent, 'system': system_stats(home, state_dir), 'errors': errors,
                 'collector': collector_metadata(home)}
@@ -3912,6 +4188,11 @@ HOOK_LABELS = {
     'PostToolUseFailure': 'Tool error'}
 
 
+def hook_status_message(provider, name):
+    label = 'Checking permission' if provider == 'codex' and name == 'PermissionRequest' else HOOK_LABELS.get(name, name)
+    return 'Wokintosh · ' + label
+
+
 def observer_handler(handler):
     return isinstance(handler, dict) and handler.get('type') == 'command' and MARKER in str(handler.get('command', ''))
 
@@ -3933,7 +4214,7 @@ def hook_install_config(provider, command, existing, installed_events=()):
             for handler in handlers:
                 if observer_handler(handler):
                     handler.update(command=observer_command,
-                                   statusMessage='Wokintosh · ' + HOOK_LABELS.get(name, name))
+                                   statusMessage=hook_status_message(provider, name))
                     if handler in retained:
                         continue  # Equivalent handlers in this group only; matchers remain independent.
                 retained.append(handler)
@@ -3949,7 +4230,7 @@ def hook_install_config(provider, command, existing, installed_events=()):
             raise ValueError('Existing hook event must be an array: ' + name)
         if not any(observer_handler(h) for e in entries for h in e.get('hooks', [])):
             entries.append({'hooks': [{'type': 'command', 'command': observer_command,
-                                      'statusMessage': 'Wokintosh · ' + HOOK_LABELS[name], 'timeout': 3}]})
+                                      'statusMessage': hook_status_message(provider, name), 'timeout': 3}]})
     return result
 
 
@@ -4226,7 +4507,7 @@ def hook_install_toml(text, command, migrated):
             continue
         previous_handlers.append((signature, opaque_metadata))
         own_events.add(name)
-        for key, value in (('command', observer_command), ('statusMessage', 'Wokintosh · ' + HOOK_LABELS.get(name, name))):
+        for key, value in (('command', observer_command), ('statusMessage', hook_status_message('codex', name))):
             if key in fields:
                 start, end, _ = fields[key]
                 edits.append((start, end, toml_value(value)))
@@ -4388,6 +4669,12 @@ def main(argv=None):
     rex_target.add_argument('--provider', choices=tuple(REX_APPS.values()), required=True)
     rex_target.add_argument('--session-id', required=True)
     rex_target.add_argument('--tab-on-host', help='Return only a verified single-pane tab on this collector host')
+    rex_unread = sub.add_parser('rex-unread', help='Set the unread flag on a verified Rex pane')
+    rex_unread.add_argument('--provider', choices=tuple(REX_APPS.values()), required=True)
+    rex_unread.add_argument('--session-id', required=True)
+    rex_unread.add_argument('--tab-on-host', required=True)
+    rex_unread.add_argument('--client-label', required=True)
+    rex_unread.add_argument('--unread', choices=('true', 'false'), required=True)
     hook = sub.add_parser('hook', help='Observe a lifecycle hook from stdin; always return neutral JSON')
     hook.add_argument('--provider', choices=PROVIDERS, required=True)
     hook.add_argument('--event', choices=ANTIGRAVITY_EVENTS, help='Antigravity event name supplied by the installed observer')
@@ -4408,6 +4695,8 @@ def main(argv=None):
     control.add_argument('action')
     control.add_argument('control_id')
     control.add_argument('--local-sources', action='store_true', help=argparse.SUPPRESS)
+    usage = sub.add_parser('usage-source', help='Opt in to reporting subscription quotas from CodexBar')
+    usage.add_argument('operation', choices=('enable', 'disable', 'snapshot'))
     source = sub.add_parser('now-playing-source', help='Manage this Linux user’s MPRIS sharing')
     source_commands = source.add_subparsers(dest='operation', required=True)
     enable = source_commands.add_parser('enable', help='Enable Now Playing with the systemd user service')
@@ -4433,6 +4722,10 @@ def main(argv=None):
             print(json.dumps({'windowID': window} if window else None))
         else:
             print(json.dumps(make_snapshot(args.home, state_dir, now, rex_lookup=(args.provider, identity)) if identity else None))
+    elif args.command == 'rex-unread':
+        applied = set_rex_unread(args.home, state_dir, now, args.provider, canonical_thread_id(args.session_id),
+                                 args.tab_on_host, args.client_label, args.unread == 'true')
+        return 0 if applied else 1
     elif args.command == 'refresh-observer':
         try:
             print(json.dumps(refresh_managed_observer(args.home)))
@@ -4442,6 +4735,13 @@ def main(argv=None):
         result = now_playing_control(args.home, args.action, args.control_id, local_sources=args.local_sources)
         print(json.dumps(result, ensure_ascii=False))
         return 0 if result['status'] == 'ok' else 1
+    elif args.command == 'usage-source':
+        if args.operation == 'snapshot':
+            print(json.dumps(codexbar_usage(args.home, state_dir, now)))
+        else:
+            if state_dir.is_symlink():
+                parser.error('The collector state directory cannot be a symlink')
+            atomic_json(state_dir / 'codexbar-usage.json', {'enabled': args.operation == 'enable'})
     elif args.command == 'now-playing-source':
         try:
             status = manage_now_playing(args.home, args.operation, getattr(args, 'allow_controls', False),

@@ -109,12 +109,33 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual({row["id"] for row in snapshot["sessions"]}, {source, target, other})
         self.assertNotIn("continuedClaudeSessions", snapshot)
 
-    def test_hook_attention_and_resume_transitions(self):
-        result=agent.apply_hook_state({"id":"a","provider":"codex","state":"working"},{"hook_event_name":"PermissionRequest","session_id":"a"},NOW)
+    def test_claude_hook_attention_and_resume_transitions(self):
+        result=agent.apply_hook_state({"id":"a","provider":"claude","state":"working"},{"hook_event_name":"PermissionRequest","session_id":"a"},NOW)
         self.assertIsNotNone(result)
         self.assertEqual(result["state"],"needsAttention")
         resumed=agent.apply_hook_state(result,{"hook_event_name":"PreToolUse","session_id":"a"},NOW)
         self.assertEqual(resumed["state"],"working")
+
+    def test_hook_only_codex_review_and_legacy_summary_complete_normally(self):
+        state = self.root / 'state'
+        event = {'session_id': 'a', 'hook_event_name': 'PermissionRequest'}
+        agent.ingest_hook('codex', event, self.root, state, NOW)
+        path = next((state / 'hooks').glob('*.json'))
+        for legacy in (False, True):
+            if legacy:
+                row = json.loads(path.read_text())
+                row.update(state='needsAttention', activity='Approval needed',
+                           background=dict(version=1, foregroundState='needsAttention',
+                                           foregroundUpdatedAt=STAMP, tasks=[]))
+                path.write_text(json.dumps(row))
+            result = agent.make_snapshot(self.root, state, NOW)['sessions'][0]
+            self.assertEqual((result['state'], result['activity']), ('working', 'Working'))
+
+        agent.ingest_hook('codex', dict(event, hook_event_name='Stop'), self.root, state,
+                          NOW + timedelta(seconds=1))
+        result = agent.make_snapshot(self.root, state, NOW + timedelta(seconds=1))['sessions'][0]
+        self.assertEqual((result['state'], result['activity']), ('finished', 'Turn completed'))
+
     def test_snapshot_keeps_multiple_sessions_and_both_providers(self):
         self.log(".codex/sessions/a.jsonl",self.codex("a"))
         self.log(".codex/sessions/b.jsonl",self.codex("b"))
@@ -155,7 +176,8 @@ class CollectorTests(unittest.TestCase):
         parents=[s for s in sessions if s["id"]=="parent"]
         children=[s for s in sessions if s.get("parentId")=="parent"]
         self.assertEqual(len(parents),2)
-        self.assertTrue(all(s["state"]=="needsAttention" for s in parents))
+        self.assertEqual({s["provider"]: s["state"] for s in parents},
+                         {"claude": "needsAttention", "codex": "working"})
         self.assertEqual(len(children),2)
         self.assertTrue(all(s["state"]=="finished" for s in children))
 
@@ -221,7 +243,7 @@ class CollectorTests(unittest.TestCase):
         self.log(".codex/sessions/a.jsonl",rows)
         agent.ingest_hook("codex",{"session_id":"a","hook_event_name":"PermissionRequest"},self.root,self.root/"state",NOW+timedelta(seconds=2))
         result=agent.make_snapshot(self.root,self.root/"state",NOW+timedelta(seconds=3))["sessions"][0]
-        self.assertEqual(result["state"],"needsAttention")
+        self.assertEqual(result["state"],"working")
         self.assertEqual((result["title"],result["project"],result["parentId"]),("Custom parent","project","ancestor"))
 
     def test_parallel_output_does_not_clear_pending_input(self):
@@ -338,7 +360,7 @@ class CollectorTests(unittest.TestCase):
         state=self.root/"state"
         agent.ingest_hook("codex",{"session_id":"a","hook_event_name":"PermissionRequest"},self.root,state,NOW)
         agent.ingest_hook("codex",{"session_id":"a","agent_id":"a","hook_event_name":"SubagentStop"},self.root,state,NOW)
-        self.assertEqual(agent.make_snapshot(self.root,state,NOW)["sessions"][0]["state"],"needsAttention")
+        self.assertEqual(agent.make_snapshot(self.root,state,NOW)["sessions"][0]["state"],"working")
 
     def test_installed_command_keeps_explicit_home_and_state_directory(self):
         state=self.root/"state"
@@ -388,7 +410,7 @@ class CollectorTests(unittest.TestCase):
         state=self.root/"state"
         self.assertEqual(agent.make_snapshot(self.root,state,NOW)["sessions"][0]["state"],"needsAttention")
         args=[sys.executable,str(Path(agent.__file__).resolve()),"--home",str(self.root),"--state-dir",str(state)]
-        for name in ("PreToolUse","PostToolUse"):
+        for name in ("PreToolUse","PermissionRequest","PostToolUse"):
             event={"session_id":"a","hook_event_name":name,"tool_name":"Bash","tool_use_id":"parallel-1"}
             observed=subprocess.run(args+["hook","--provider","codex"],input=json.dumps(event),capture_output=True,text=True,check=True,timeout=10)
             self.assertEqual(observed.stdout.strip(),"{}")

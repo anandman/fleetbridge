@@ -89,6 +89,50 @@ import FleetBridgeCore
         XCTAssertTrue(key.publicKey.isValidSignature(signature, for: Data("\(jwt[0]).\(jwt[1])".utf8)))
     }
 
+    func testDecisionDeliveryIsPrivateAndIndependentOfAgentAlerts() async throws {
+        let directory = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        defer { PushURLProtocol.stub.reset() }
+        try install(P256.Signing.PrivateKey(), in: directory)
+        PushURLProtocol.stub.respond(status: 200)
+        let sender = AgentPushSender(directory: directory, protocolClasses: [PushURLProtocol.self])
+        var state = FleetBridgeState()
+        state.configuration.publishing.enabled = true
+        let engine = AgentStateEngine(state: state)
+        let view = state.configuration.fleetViewID
+        let publisher = state.configuration.publishing.publisherID
+        let token = String(repeating: "A", count: 43)
+        let delivery = AgentNotificationDelivery(directory: directory, engine: engine, sender: sender)
+        delivery.activate(token: token)
+        let options = AgentNotificationOptions(deviceToken: deviceToken, environment: .sandbox, viewID: view,
+                                               needsYou: false, done: false, decisions: true)
+        let device = UUID()
+        let actualNow = Date()
+        XCTAssertTrue(options.valid)
+        XCTAssertTrue(try delivery.register(.init(publisherID: publisher, deviceID: device, options: options), at: actualNow).registered)
+        let other = AgentNotificationOptions(deviceToken: String(repeating: "8b", count: 32), environment: .sandbox, viewID: view,
+                                             needsYou: true, done: false)
+        _ = try delivery.register(.init(publisherID: publisher, deviceID: UUID(), options: other), at: actualNow)
+        let route = GiteaDecisionRoute(publisherID: publisher,
+                                       url: URL(string: "https://gitea.example.com/team/private/issues/42")!)
+        await delivery.deliverDecision(route)
+        XCTAssertEqual(PushURLProtocol.stub.requests.count, 1)
+        let request = try XCTUnwrap(PushURLProtocol.stub.requests.first)
+        XCTAssertEqual(request.url?.lastPathComponent, deviceToken)
+        let body = try XCTUnwrap(request.httpBody)
+        XCTAssertFalse(String(decoding: body, as: UTF8.self).contains("gitea.example.com"))
+        let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        XCTAssertEqual(Set(payload.keys), ["aps", GiteaDecisionRoute.payloadKey])
+        let aps = try XCTUnwrap(payload["aps"] as? [String: [String: String]])
+        XCTAssertEqual(aps["alert"], ["title": "Needs Anand", "body": "A decision is waiting."])
+        let sealed = try XCTUnwrap(payload[GiteaDecisionRoute.payloadKey] as? String)
+        XCTAssertEqual(try GiteaDecisionRoute.open(sealed, pairingToken: token), route)
+        XCTAssertThrowsError(try GiteaDecisionRoute.open(sealed, pairingToken: String(repeating: "B", count: 43)))
+        _ = try delivery.register(.init(publisherID: publisher, deviceID: device, revision: 2, options: nil), at: actualNow)
+        await delivery.deliverDecision(route)
+        XCTAssertEqual(PushURLProtocol.stub.requests.count, 1)
+    }
+
     func testWidgetRefreshUsesTheWidgetTopicAndOnlyAContentChangedSignal() async throws {
         let directory = temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }

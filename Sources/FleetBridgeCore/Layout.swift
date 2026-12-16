@@ -1,8 +1,8 @@
 import Foundation
 public enum WidgetKind: String, Codable, CaseIterable, Identifiable, Sendable {
-    case agents, music, system, clock, weather, calendar
+    case agents, music, system, clock, weather, calendar, usage
     public var id: String { rawValue }
-    public var title: String { switch self { case .agents: return "Agents"; case .music: return "Now Playing"; case .system: return "System"; case .clock: return "Clock"; case .weather: return "Weather"; case .calendar: return "Calendar" } }
+    public var title: String { switch self { case .agents: return "Agents"; case .music: return "Now Playing"; case .system: return "System"; case .clock: return "Clock"; case .weather: return "Weather"; case .calendar: return "Calendar"; case .usage: return "AI Usage" } }
 }
 public struct WidgetFrame: Codable, Equatable, Sendable {
     public var x: Double; public var y: Double; public var width: Double; public var height: Double
@@ -15,6 +15,7 @@ public struct WidgetFrame: Codable, Equatable, Sendable {
         case .system: return (0.18, 0.12)
         case .clock: return (0.14, 0.12)
         case .weather: return (0.13, 0.12)
+        case .usage: return (0.20, 0.15)
         }
     }
     public func clamped(for kind: WidgetKind) -> WidgetFrame {
@@ -47,6 +48,28 @@ public struct Widget: Codable, Equatable, Identifiable, Sendable {
         action=(try? c.decode(WidgetAction.self,forKey:.action)) ?? WidgetAction()
     }
 }
+/// Keep newer tiles separate from the original list so older clients can
+/// still open the other widgets in a dashboard or setup export.
+struct StoredUsageWidget: Codable {
+    let position: Int
+    let widget: Widget
+
+    static func entries(in widgets: [Widget]) -> [StoredUsageWidget]? {
+        let usage = widgets.enumerated().compactMap { index, widget in
+            widget.kind == .usage ? StoredUsageWidget(position: index, widget: widget) : nil
+        }
+        return usage.isEmpty ? nil : usage
+    }
+
+    static func merge(_ extras: [StoredUsageWidget], into widgets: [Widget]) -> [Widget] {
+        var result = widgets
+        for item in extras.sorted(by: { $0.position < $1.position }) where item.widget.kind == .usage {
+            result.insert(item.widget, at: min(max(0, item.position), result.count))
+        }
+        return result
+    }
+}
+
 public struct RemoteHost: Codable, Equatable, Identifiable, Sendable {
     public var id: UUID; public var name: String; public var destination: String; public var collectorPath: String; public var enabled: Bool
     public init(name: String, destination: String, collectorPath: String = "~/.local/bin/wokintosh-agent") { self.id=UUID(); self.name=name; self.destination=destination; self.collectorPath=collectorPath; self.enabled=true }
@@ -63,7 +86,7 @@ public struct DashboardDocument: Codable, Equatable, Sendable {
     public var blockedSessions=BlockedSessionTracker()
     public var reportedBlockedSessions=ReportedBlockedSessionTracker()
     public init(widgets: [Widget]) { self.widgets=widgets }
-    private enum CodingKeys: String, CodingKey { case layoutGridRevision,snapToGrid,nativeFullscreen,showDockIcon,completions,blockedSessions,reportedBlockedSessions,version, widgets, textScale, remoteHosts, weatherPlace, latitude, longitude, fahrenheit, displayID, presentationEnabled, previewMode, previewWidthMM }
+    private enum CodingKeys: String, CodingKey { case layoutGridRevision,snapToGrid,nativeFullscreen,showDockIcon,completions,blockedSessions,reportedBlockedSessions,version, widgets, usageWidgets, textScale, remoteHosts, weatherPlace, latitude, longitude, fahrenheit, displayID, presentationEnabled, previewMode, previewWidthMM }
     public init(from decoder: Decoder) throws {
         let values=try decoder.container(keyedBy:CodingKeys.self)
         version=try values.decodeIfPresent(Int.self,forKey:.version) ?? 1
@@ -99,11 +122,37 @@ public struct DashboardDocument: Codable, Equatable, Sendable {
         for index in widgets.indices where widgets[index].kind == .weather && migrations[index].weatherOptions == nil {
             widgets[index].weatherOptions=WeatherWidgetOptions(place:weatherPlace,latitude:latitude,longitude:longitude,fahrenheit:fahrenheit)
         }
+        let usageWidgets = try values.decodeIfPresent([StoredUsageWidget].self, forKey: .usageWidgets) ?? []
+        widgets = StoredUsageWidget.merge(usageWidgets, into: widgets)
         displayID=try values.decodeIfPresent(UInt32.self,forKey:.displayID)
         presentationEnabled=try values.decodeIfPresent(Bool.self,forKey:.presentationEnabled) ?? false
         previewMode=try values.decodeIfPresent(Bool.self,forKey:.previewMode) ?? false
         previewWidthMM=try values.decodeIfPresent(Double.self,forKey:.previewWidthMM) ?? 111
     }
+    public func encode(to encoder: Encoder) throws {
+        var values = encoder.container(keyedBy: CodingKeys.self)
+        try values.encode(version, forKey: .version)
+        try values.encode(widgets.filter { $0.kind != .usage }, forKey: .widgets)
+        try values.encodeIfPresent(StoredUsageWidget.entries(in: widgets), forKey: .usageWidgets)
+        try values.encode(textScale, forKey: .textScale)
+        try values.encode(remoteHosts, forKey: .remoteHosts)
+        try values.encode(weatherPlace, forKey: .weatherPlace)
+        try values.encodeIfPresent(latitude, forKey: .latitude)
+        try values.encodeIfPresent(longitude, forKey: .longitude)
+        try values.encode(fahrenheit, forKey: .fahrenheit)
+        try values.encodeIfPresent(displayID, forKey: .displayID)
+        try values.encode(presentationEnabled, forKey: .presentationEnabled)
+        try values.encode(previewMode, forKey: .previewMode)
+        try values.encode(previewWidthMM, forKey: .previewWidthMM)
+        try values.encode(layoutGridRevision, forKey: .layoutGridRevision)
+        try values.encode(snapToGrid, forKey: .snapToGrid)
+        try values.encode(nativeFullscreen, forKey: .nativeFullscreen)
+        try values.encode(showDockIcon, forKey: .showDockIcon)
+        try values.encode(completions, forKey: .completions)
+        try values.encode(blockedSessions, forKey: .blockedSessions)
+        try values.encode(reportedBlockedSessions, forKey: .reportedBlockedSessions)
+    }
+
     public static var defaultLayout: DashboardDocument {
         DashboardDocument(widgets: [.agents, .music, .calendar, .weather, .system].compactMap { kind in
             DashboardGrid.defaultFrame(for: kind).map { Widget(kind: kind, frame: $0) }

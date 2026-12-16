@@ -98,8 +98,9 @@ public actor LocalPythonDiscovery {
         if let pending { return await pending.value }
         if let nextRetry, Date() < nextRetry { return nil }
         let probe = self.probe
-        let task = Task.detached(priority: .utility) { () -> String? in
-            guard let path = try? probe(), FileManager.default.isExecutableFile(atPath: path) else { return nil }
+        let task = Task<String?, Never> {
+            guard let path = try? await CommandRunner.offload(probe),
+                  FileManager.default.isExecutableFile(atPath: path) else { return nil }
             return path
         }
         pending = task

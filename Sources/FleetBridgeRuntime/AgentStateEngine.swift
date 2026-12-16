@@ -9,10 +9,13 @@ public enum AgentControlOrigin {case mobile,local(AgentView)}
     private var epoch=UUID()
     private let authorityID=UUID()
     private var sequence:UInt64=0
+    // Even without a commit, the same rows can age into another display section.
+    private var wireCache: (sequence: UInt64, builtAt: Date, bytes: Data)?
     private var versions:[String:UUID]=[:]
     private var applied:[UUID:(AgentControlCommand,AgentView,Date)]=[:]
     private let persist:(FleetBridgeState)throws->Void
     var didCommit: ((FleetBridgeSnapshot, Date) -> Void)?
+    var didChangeManualBlock: ((PublishedAgentRow, Bool) -> Void)?
     public var snapshot:FleetBridgeSnapshot {FleetBridgeSnapshot(state:state,epoch:epoch,versions:versions,authorityID:authorityID,sequence:sequence)}
     public init(state:FleetBridgeState=FleetBridgeState(),persist:@escaping(FleetBridgeState)throws->Void={_ in}) {
         var state=state;state.configuration.ensureFleetView();self.state=state;self.persist=persist
@@ -74,7 +77,7 @@ public enum AgentControlOrigin {case mobile,local(AgentView)}
         }
         guard imported.version==1,imported.configuration.isValid,imported.migration==nil else {throw FleetBridgeError.invalid}
         var next=imported;next.migration=ServiceMigrationReceipt(id:id,sourceDigest:sourceDigest,appliedAt:now)
-        try commit(next);epoch=UUID();versions.removeAll();applied.removeAll()
+        try commit(next);epoch=UUID();versions.removeAll();applied.removeAll();wireCache=nil
     }
     private func seal(_ next:inout FleetBridgeState,at now:Date=Date()) {
         if next.migration==nil {next.migration=ServiceMigrationReceipt(id:UUID(),sourceDigest:"initialized",appliedAt:now)}
@@ -89,24 +92,38 @@ public enum AgentControlOrigin {case mobile,local(AgentView)}
         }
         config.ensureFleetView();guard config.isValid else {throw FleetBridgeError.invalid}
         config.revision=UUID();next.configuration=config;seal(&next)
-        try commit(next);epoch=UUID();versions.removeAll();applied.removeAll()
+        try commit(next);epoch=UUID();versions.removeAll();applied.removeAll();wireCache=nil
     }
     public func rows(for view:AgentView?=nil,at now:Date=Date())->[SessionRow] {snapshot.rows(for:view,at:now)}
     public func agents(for view:AgentView,local:Bool=false,at now:Date=Date())->PublishedAgents {snapshot.agents(for:view,local:local,at:now)}
     public func feed(at now:Date=Date())throws->PublishedWidgetFeed {
+        try PublishedWidgetFeed.decode(buildWireFeed(at: now))
+    }
+
+    func encodedFeed(at now: Date) throws -> Data {
+        guard state.configuration.publishing.enabled else { throw AgentControlError.disabled }
+        if let cached = wireCache, cached.sequence == sequence,
+           (0..<2).contains(now.timeIntervalSince(cached.builtAt)) {
+            return cached.bytes
+        }
+        let bytes = try buildWireFeed(at: now)
+        wireCache = (sequence, now, bytes)
+        return bytes
+    }
+
+    private func buildWireFeed(at now: Date) throws -> Data {
         guard state.configuration.publishing.enabled else {throw AgentControlError.disabled}
         let current=snapshot
         let views=state.configuration.views.filter(\.published)
         let widgets=views.map{PublishedWidget(id:$0.id,name:$0.name,agents:current.agents(for:$0,at:now))}
         let name=state.feeds["local"]?.displayName ?? "FleetBridge"
         let source=PublishedWidgetFeed(publisherID:state.configuration.publishing.publisherID,publisherName:name,publishedAt:now,widgets:widgets)
-        let data=try source.encoded(finalize:{feed in
+        return try source.encoded(finalize:{feed in
             for index in feed.widgets.indices {
                 guard var agents=feed.widgets[index].agents,let view=views.first(where:{$0.id==feed.widgets[index].id}) else {continue}
-                current.decorate(&agents,view:view);feed.widgets[index].agents=agents
+                current.updateBulkControls(&agents,view:view);feed.widgets[index].agents=agents
             }
         })
-        return try PublishedWidgetFeed.decode(data)
     }
     public func apply(_ command:AgentControlCommand,origin:AgentControlOrigin = .mobile,at now:Date=Date())throws {
         guard command.isValid,abs(now.timeIntervalSince(command.issuedAt))<=60 else {throw AgentControlError.conflict}
@@ -162,6 +179,9 @@ public enum AgentControlOrigin {case mobile,local(AgentView)}
         for row in targets {invalidate(row.id)}
         if applied.count>=2048 {applied.removeAll()}
         applied[command.id]=(command,view,now)
+        if let row = targets.first, [.markBlocked, .clearManualBlocked].contains(command.action) {
+            didChangeManualBlock?(row, command.action == .markBlocked)
+        }
     }
     private func commit(_ next:FleetBridgeState)throws {
         try persist(next)
@@ -170,6 +190,7 @@ public enum AgentControlOrigin {case mobile,local(AgentView)}
         didCommit?(snapshot, Date())
     }
     private func invalidate(_ id:String) {
+        wireCache=nil
         if versions.count>=2048 {epoch=UUID();versions.removeAll();applied.removeAll()}
         versions[id]=UUID()
     }

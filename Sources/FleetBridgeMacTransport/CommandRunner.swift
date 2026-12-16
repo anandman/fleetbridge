@@ -9,6 +9,51 @@ public enum RunnerError: LocalizedError {
 }
 
 public enum CommandRunner {
+    private static let collectionWorkers = makeWorkers(count: 6, quality: .utility)
+    private static let actionWorkers = makeWorkers(count: 2, quality: .userInitiated)
+
+    private static func makeWorkers(count: Int, quality: QualityOfService) -> OperationQueue {
+        let queue = OperationQueue()
+        queue.maxConcurrentOperationCount = count
+        queue.qualityOfService = quality
+        return queue
+    }
+
+    private final class Cancellation: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cancelled = false
+
+        func cancel() { lock.withLock { cancelled = true } }
+        var isCancelled: Bool { lock.withLock { cancelled } }
+    }
+
+    /// Process waiting and synchronous disk I/O must not occupy Swift executor threads.
+    public static func offload<T: Sendable>(interactive: Bool = false,
+                                            _ work: @escaping @Sendable () throws -> T) async throws -> T {
+        let cancellation = Cancellation()
+        let workers = interactive ? actionWorkers : collectionWorkers
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                workers.addOperation {
+                    if cancellation.isCancelled {
+                        continuation.resume(throwing: CancellationError())
+                    } else {
+                        continuation.resume(with: Result(catching: work))
+                    }
+                }
+            }
+        } onCancel: {
+            cancellation.cancel()
+        }
+    }
+
+    public static func runAsync(_ executable: String, arguments: [String], timeout: TimeInterval,
+                                maxBytes: Int = 16 * 1024 * 1024, interactive: Bool = false) async throws -> Data {
+        try await offload(interactive: interactive) {
+            try run(executable, arguments: arguments, timeout: timeout, maxBytes: maxBytes)
+        }
+    }
+
     /// Call off the main actor. Files avoid pipe deadlocks and keep output bounded.
     public static func run(_ executable: String, arguments: [String], timeout: TimeInterval, maxBytes: Int = 16 * 1024 * 1024) throws -> Data {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("wokintosh-command-" + UUID().uuidString)

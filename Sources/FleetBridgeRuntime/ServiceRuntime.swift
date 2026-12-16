@@ -14,6 +14,8 @@ import FleetBridgeMacTransport
     private let adminToken:String
     private let polling:ServicePolling
     private let weather: WeatherService
+    private let usage: CodexBarUsagePolling
+    private let gitea: GiteaIssuePolling
     private let notifications: AgentNotificationDelivery
     private let widgetRefresh: WidgetRefreshDelivery
     private var adminServer:ServiceHTTPServer?
@@ -43,7 +45,14 @@ import FleetBridgeMacTransport
         engine.didCommit = { [weak widgetRefresh] snapshot, now in
             widgetRefresh?.observe(snapshot, at: now)
         }
+        engine.didChangeManualBlock = { [weak polling] row, unread in
+            polling?.mirrorManualBlock(row, unread: unread)
+        }
         weather = WeatherService(directory: self.directory)
+        usage = CodexBarUsagePolling(engine: engine, collector: collector)
+        gitea = GiteaIssuePolling(engine: engine, directory: self.directory) { [weak notifications] route in
+            await notifications?.deliverDecision(route)
+        }
         polling.didIngest = { [weak notifications] snapshot, now in
             notifications?.observe(snapshot, at: now)
         }
@@ -57,6 +66,10 @@ import FleetBridgeMacTransport
         try store.save(engine.state)
         let router=ServiceRouter(engine:engine,interface:.admin,token:adminToken)
         router.weatherService = weather
+        router.usageFeed = { [weak usage] in
+            guard let usage else { throw FleetBridgeError.unavailable }
+            return try usage.encodedFeed(local: true)
+        }
         router.statusProvider={ [weak self] in self?.status }
         router.pairingProvider={ [weak self] in
             guard let self else {throw FleetBridgeError.unavailable}
@@ -82,6 +95,8 @@ import FleetBridgeMacTransport
         catch {connectionProblem="Private publishing could not be started"}
         try saveRegistry();polling.start()
         weather.start()
+        usage.start()
+        gitea.start()
         recoveryTask=Task { [weak self] in
             while !Task.isCancelled {
                 guard let interval=self?.recoveryInterval else {return}
@@ -104,6 +119,8 @@ import FleetBridgeMacTransport
         if let server=mobileServer {await server.stop()};mobileServer=nil
         await polling.stop()
         await weather.stop()
+        await gitea.stop()
+        await usage.stop()
         await notifications.shutdown()
         await widgetRefresh.shutdown()
         if let saved=try? ServiceRegistryFile.load(directory:directory),saved.instanceID==instanceID {
@@ -175,6 +192,14 @@ import FleetBridgeMacTransport
         }
         mobileServer=nil;mobilePort=nil;runningMobileToken=nil
         let router=ServiceRouter(engine:engine,interface:.mobile,token:token)
+        router.usageFeed = { [weak usage] in
+            guard let usage else { throw FleetBridgeError.unavailable }
+            return try usage.encodedFeed()
+        }
+        router.giteaFeed = { [weak gitea] in
+            guard let gitea else { throw FleetBridgeError.unavailable }
+            return try gitea.encodedFeed()
+        }
         router.onWidgetRefreshRegistration = { [weak self] registration, now in
             guard let self, self.runningMobileToken == token else { throw FleetBridgeError.unavailable }
             return try self.widgetRefresh.register(registration, at: now)

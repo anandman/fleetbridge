@@ -42,6 +42,29 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(document, recovered)
         XCTAssertEqual(Set(recovered.widgets.map(\.kind)), Set([.agents, .music, .calendar, .weather, .system]))
     }
+    func testUsageWidgetsKeepLegacyLayoutAndSetupReadable() throws {
+        let existing = DashboardDocument.defaultLayout
+        var document = existing
+        let usage = Widget(kind: .usage, frame: WidgetFrame(x: 0.2, y: 0.2, width: 0.4, height: 0.3))
+        document.widgets.insert(usage, at: 2)
+
+        struct LegacyWidgets: Decodable {
+            enum Kind: String, Decodable { case agents, music, system, clock, weather, calendar }
+            struct Entry: Decodable { let id: UUID; let kind: Kind }
+            let widgets: [Entry]
+        }
+
+        let data = try JSONEncoder().encode(document)
+        let decoder = JSONDecoder()
+        XCTAssertEqual(try decoder.decode(LegacyWidgets.self, from: data).widgets.map(\.id), existing.widgets.map(\.id))
+        XCTAssertEqual(try decoder.decode(DashboardDocument.self, from: data), document)
+
+        let setup = DashboardSetup.export(document: document, kind: .setup)
+        let setupData = try setup.encoded()
+        XCTAssertEqual(try decoder.decode(LegacyWidgets.self, from: setupData).widgets.map(\.id), existing.widgets.map(\.id))
+        XCTAssertEqual(try DashboardSetup.decode(setupData).widgets, document.widgets)
+    }
+
     func testSnapshotDecodesFractionalTimesAndFutureStateSafely() throws {
         let json = #"{"schemaVersion":1,"host":{"id":"linux","name":"Linux","platform":"linux"},"generatedAt":"2026-10-29T22:00:00.123Z","sessions":[{"id":"a","provider":"codex","title":"Task","project":"p","state":"future-state","updatedAt":"2026-10-29T22:00:00Z"}],"system":{}}"#
         let snapshot = try Snapshot.decode(Data(json.utf8))
