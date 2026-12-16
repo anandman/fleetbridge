@@ -16,7 +16,7 @@ public enum SourceFreshness:String,Sendable {case current,stale,offline}
 public struct PublishedAgentRow:Codable,Equatable,Identifiable,Sendable {
     public let hostID:String
     public let hostName:String
-    public let session:AgentSession
+    public private(set) var session:AgentSession
     public let connected:Bool
     public let completionPending:Bool
     public let sourceObservedAt:Date?
@@ -31,6 +31,8 @@ public struct PublishedAgentRow:Codable,Equatable,Identifiable,Sendable {
                              updatedAt:source.updatedAt,isHelper:source.isHelper,goalBlocked:source.goalBlocked,openURLs:source.openURLs,background:source.background)
         connected=row.connected;completionPending=row.completionPending;sourceObservedAt=observedAt
     }
+    mutating func showManualBlock() { session.state = .blocked }
+
     public func freshness(at now:Date)->SourceFreshness {
         guard connected else {return .offline}
         guard let sourceObservedAt,now.timeIntervalSince(sourceObservedAt)<=1800,
@@ -149,6 +151,18 @@ public struct PublishedWidgetFeed:Codable,Equatable,Sendable {
         guard widgets.count<=128,Set(widgets.map(\.id)).count==widgets.count,
               widgets.allSatisfy({$0.agents?.isValid == true}) else {throw WidgetFeedError.invalid}
         let encoder=JSONEncoder();encoder.dateEncodingStrategy = .iso8601;encoder.outputFormatting=[.sortedKeys]
+        let rows = widgets.reduce(0) { $0 + $1.agents!.rows.count + ($1.agents!.earlierRows?.count ?? 0) }
+        // Small feeds fit without measuring each row separately. Large publications
+        // still use the bounded row budget and never encode all views at once.
+        if rows <= 128 {
+            let bytes = try encoder.encode(self)
+            if bytes.count <= Self.maximumBytes {
+                guard let finalize else { return bytes }
+                var complete = self
+                finalize(&complete)
+                return try Self.encodeFinal(complete, using: encoder)
+            }
+        }
         // Reserve envelope/payload metadata once, then spend the remaining bytes on
         // ordered row prefixes, one row per widget per round. Each candidate row is
         // measured once; the full feed is encoded only after the budget is assigned.
@@ -179,9 +193,14 @@ public struct PublishedWidgetFeed:Codable,Equatable,Sendable {
         // Receipts are issued for these exact transmitted prefixes, never the
         // larger pre-budget arrays. The final size check also bounds the callback.
         finalize?(&bounded)
-        guard bounded.widgets.count<=128,Set(bounded.widgets.map(\.id)).count==bounded.widgets.count,bounded.widgets.allSatisfy({$0.agents?.isValid == true}) else {throw WidgetFeedError.invalid}
-        let data=try encoder.encode(bounded)
-        guard data.count<=Self.maximumBytes else {throw WidgetFeedError.oversized}
-        return data
+        return try Self.encodeFinal(bounded, using: encoder)
+    }
+
+    private static func encodeFinal(_ feed: Self, using encoder: JSONEncoder) throws -> Data {
+        guard feed.widgets.count <= 128, Set(feed.widgets.map(\.id)).count == feed.widgets.count,
+              feed.widgets.allSatisfy({ $0.agents?.isValid == true }) else { throw WidgetFeedError.invalid }
+        let bytes = try encoder.encode(feed)
+        guard bytes.count <= maximumBytes else { throw WidgetFeedError.oversized }
+        return bytes
     }
 }

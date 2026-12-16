@@ -8,6 +8,18 @@ public struct ServiceHTTPRequest:Sendable {
     public let path:String
     public let headers:[String:String]
     public let body:Data
+    let supportsKeepAlive: Bool
+
+    init(method: String, path: String, headers: [String: String], body: Data, supportsKeepAlive: Bool = false) {
+        self.method = method
+        self.path = path
+        self.headers = headers
+        self.body = body
+        self.supportsKeepAlive = supportsKeepAlive
+    }
+    var isMobileRexLookup: Bool {
+        method == "POST" && ["/v1/rex-tab", "/wokintosh/v1/rex-tab"].contains(path)
+    }
     var isMobileMusicAction: Bool {
         method == "POST" && ["/v1/music-actions", "/wokintosh/v1/music-actions"].contains(path)
     }
@@ -41,7 +53,10 @@ public struct ServiceHTTPRequest:Sendable {
         let body=Data(bytes[boundary.upperBound...])
         guard body.count<=length else {throw ServiceHTTPError(status:400,message:"Bad Request")}
         if body.count<length {return nil}
-        return Self(method:method,path:path,headers:headers,body:body)
+        let closes = headers["connection"]?.lowercased().split(separator: ",")
+            .contains { $0.trimmingCharacters(in: .whitespaces) == "close" } ?? false
+        return Self(method: method, path: path, headers: headers, body: body,
+                    supportsKeepAlive: first[2] == "HTTP/1.1" && !closes)
     }
 }
 
@@ -53,8 +68,9 @@ public struct ServiceHTTPResult:Sendable {
         self.status=status;self.message=message
         self.body=body ?? (try? JSONSerialization.data(withJSONObject:["error":message],options:.sortedKeys)) ?? Data()
     }
-    public func encoded(head:Bool=false)->Data {
-        let header="HTTP/1.1 \(status) \(message)\r\nContent-Type: application/json; charset=utf-8\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\nContent-Length: \(body.count)\r\n\r\n"
+    public func encoded(head: Bool = false, keepAlive: Bool = false) -> Data {
+        let mode = keepAlive ? "keep-alive" : "close"
+        let header="HTTP/1.1 \(status) \(message)\r\nContent-Type: application/json; charset=utf-8\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: \(mode)\r\nContent-Length: \(body.count)\r\n\r\n"
         return Data(header.utf8)+(head ? Data() : body)
     }
 }
@@ -70,9 +86,12 @@ public enum ServiceInterface:Sendable {case mobile,admin}
     public var statusProvider:(()->ServiceStatus?)?
     public var pairingProvider:(()throws->PhonePairing?)?
     public var onRotateKey:(()throws->Void)?
+    var onWidgetRefreshRegistration: ((WidgetRefreshRegistration, Date) throws -> WidgetRefreshReceipt)?
     var onNotificationRegistration: ((AgentNotificationRegistration, Date) throws -> AgentNotificationReceipt)?
     public var onMigration:((ServiceMigrationRequest)throws->Void)?
     var weatherService: WeatherService?
+    var usageFeed: (() throws -> Data)?
+    var giteaFeed: (() throws -> Data)?
     public init(engine:AgentStateEngine,interface:ServiceInterface,token:String) {self.engine=engine;self.interface=interface;self.token=token}
     public func respond(to request:ServiceHTTPRequest,at now:Date=Date())->ServiceHTTPResult {
         guard authorized(request) else {return reply(401,"Unauthorized")}
@@ -81,10 +100,34 @@ public enum ServiceInterface:Sendable {case mobile,admin}
             case .mobile:
                 if ["GET","HEAD"].contains(request.method),["/v1/widgets","/wokintosh/v1/widgets"].contains(request.path) {
                     guard engine.state.configuration.publishing.enabled else {return reply(503,"Publishing Unavailable")}
-                    return reply(200,"OK",try engine.feed(at:now).encoded())
+                    return reply(200,"OK",try engine.encodedFeed(at: now))
                 }
                 if ["GET", "HEAD"].contains(request.method), ["/v1/device-widgets", "/wokintosh/v1/device-widgets"].contains(request.path) {
                     return reply(200, "OK", try DeviceWidgetRouting.feed(in: engine.state, at: now).encoded())
+                }
+                if ["GET", "HEAD"].contains(request.method), ["/v1/gitea-issues", "/wokintosh/v1/gitea-issues"].contains(request.path) {
+                    guard engine.state.configuration.publishing.enabled, let giteaFeed else {
+                        return reply(503, "Publishing Unavailable")
+                    }
+                    return reply(200, "OK", try giteaFeed())
+                }
+                if ["GET", "HEAD"].contains(request.method), ["/v1/usage", "/wokintosh/v1/usage"].contains(request.path) {
+                    guard engine.state.configuration.publishing.enabled, let usageFeed else {
+                        return reply(503, "Publishing Unavailable")
+                    }
+                    return reply(200, "OK", try usageFeed())
+                }
+                if request.method == "POST", ["/v1/widget-refresh", "/wokintosh/v1/widget-refresh"].contains(request.path) {
+                    guard request.body.count <= WidgetRefreshRegistration.maximumBytes else { return reply(413, "Request Too Large") }
+                    let registration = try JSONDecoder().decode(WidgetRefreshRegistration.self, from: request.body)
+                    guard registration.isValid else { return reply(400, "Bad Request") }
+                    let publishing = engine.state.configuration.publishing
+                    guard publishing.enabled, registration.publisherID == publishing.publisherID else {
+                        return reply(403, "Widget Refresh Unavailable")
+                    }
+                    guard let onWidgetRefreshRegistration else { throw FleetBridgeError.unavailable }
+                    let receipt = try onWidgetRefreshRegistration(registration, now)
+                    return reply(200, "OK", try JSONEncoder().encode(receipt))
                 }
                 if request.method=="POST",["/v1/notifications","/wokintosh/v1/notifications"].contains(request.path) {
                     guard request.body.count <= AgentNotificationRegistration.maximumBytes else { return reply(413, "Request Too Large") }
@@ -105,9 +148,13 @@ public enum ServiceInterface:Sendable {case mobile,admin}
                 if request.method=="POST",["/v1/agent-actions","/wokintosh/v1/agent-actions"].contains(request.path) {
                     guard request.body.count<=16384 else {return reply(413,"Request Too Large")}
                     try engine.apply(AgentControlCommand.decode(request.body),at:now)
-                    return reply(200,"OK",try engine.feed(at:now).encoded())
+                    return reply(200,"OK",try engine.encodedFeed(at: now))
                 }
             case .admin:
+                if ["GET", "HEAD"].contains(request.method), request.path == "/v1/usage" {
+                    guard let usageFeed else { throw FleetBridgeError.unavailable }
+                    return reply(200, "OK", try usageFeed())
+                }
                 if ["GET", "HEAD"].contains(request.method), request.path == "/v1/weather" {
                     guard let weatherService else { throw FleetBridgeError.unavailable }
                     return reply(200, "OK", try JSONEncoder().encode(weatherService.readings()))
@@ -174,6 +221,24 @@ public enum ServiceInterface:Sendable {case mobile,admin}
         } catch is DecodingError {return reply(400,"Bad Request")}
         catch {return reply(503,request.method=="POST" ? "Action Unconfirmed" : "Unavailable")}
     }
+    func respondToMobileRexLookup(_ request: ServiceHTTPRequest,
+                                  resolve: (PhoneRoute) async -> RexTabLink?) async -> ServiceHTTPResult {
+        guard authorized(request) else { return reply(401, "Unauthorized") }
+        guard interface == .mobile, request.isMobileRexLookup else { return reply(404, "Not Found") }
+        guard request.body.count <= 8192 else { return reply(413, "Request Too Large") }
+        guard let route = try? JSONDecoder().decode(PhoneRoute.self, from: request.body),
+              route.isValid else { return reply(400, "Bad Request") }
+        guard engine.state.configuration.publishing.enabled,
+              engine.state.configuration.publishing.publisherID == route.publisherID else {
+            return reply(403, "Publishing Unavailable")
+        }
+        guard let feed = try? engine.feed(), let row = route.resolve(in: feed),
+              row.freshness(at: Date()) == .current else { return reply(200, "OK", Data("null".utf8)) }
+        let target = await resolve(route)
+        guard let data = try? JSONEncoder().encode(target) else { return reply(503, "Unavailable") }
+        return reply(200, "OK", data)
+    }
+
     func respondToWeatherSearch(_ request: ServiceHTTPRequest) async -> ServiceHTTPResult {
         guard authorized(request) else { return reply(401, "Unauthorized") }
         guard interface == .admin, request.method == "POST", request.path == "/v1/weather/search" else {
@@ -202,11 +267,14 @@ public enum ServiceInterface:Sendable {case mobile,admin}
         guard let command=try? JSONDecoder().decode(FleetMusicCommand.self,from:request.body),command.isValid else {
             return reply(400,"Bad Request")
         }
-        return await musicResult { try await perform(command) }
+        return await musicResult {
+            try await perform(command)
+            return nil
+        }
     }
 
     func respondToMobileMusicControl(_ request: ServiceHTTPRequest, at now: Date = Date(),
-                                     perform: (MobileMusicCommand, String) async throws -> Void) async -> ServiceHTTPResult {
+                                     perform: (MobileMusicCommand, String) async throws -> Bool) async -> ServiceHTTPResult {
         guard authorized(request) else { return reply(401, "Unauthorized") }
         guard interface == .mobile, request.isMobileMusicAction else { return reply(404, "Not Found") }
         guard request.body.count <= 4096 else { return reply(413, "Request Too Large") }
@@ -217,13 +285,18 @@ public enum ServiceInterface:Sendable {case mobile,admin}
             let state = engine.state
             try DeviceWidgetRouting.authorize(command, in: state)
             let target = try FleetMusicRouting.target(for: command.command, in: state, at: now, sharedOnly: true)
-            try await perform(command, target)
+            let hasObservation = try await perform(command, target)
+            try DeviceWidgetRouting.authorize(command, in: engine.state)
+            guard command.includeObservation == true, hasObservation else { return nil }
+            let feed = try DeviceWidgetRouting.feed(in: engine.state, at: Date())
+            guard let updated = feed.music.first(where: { $0.hostID == command.command.hostID }) else { return nil }
+            return DeviceWidgetFeed(publisherID: feed.publisherID, generatedAt: feed.generatedAt, music: [updated])
         }
     }
 
-    private func musicResult(perform: () async throws -> Void) async -> ServiceHTTPResult {
+    private func musicResult(perform: () async throws -> DeviceWidgetFeed?) async -> ServiceHTTPResult {
         do {
-            try await perform()
+            if let feed = try await perform() { return reply(200, "OK", try feed.encoded()) }
             return reply(200, "OK", Data("{\"status\":\"ok\"}".utf8))
         } catch let error as FleetMusicError {
             switch error {

@@ -34,7 +34,8 @@ struct AgentNotificationQueue: Codable, Equatable {
         mutations[id] = Mutation(revision: registration.revision, acceptedAt: now)
         guard let proposed = registration.options else { remove(id); return }
         let options = AgentNotificationOptions(deviceToken: proposed.deviceToken, environment: proposed.environment,
-                                               viewID: proposed.viewID, needsYou: proposed.needsYou, done: proposed.done)
+                                               viewID: proposed.viewID, needsYou: proposed.needsYou, done: proposed.done,
+                                               decisions: proposed.decisions)
         let duplicateIDs = devices.keys.filter { otherID in
             otherID != id && devices[otherID]?.options.environment == options.environment &&
                 devices[otherID]?.options.deviceToken == options.deviceToken
@@ -92,10 +93,10 @@ struct AgentNotificationQueue: Codable, Equatable {
     private var pairingToken: String?
     private var drain: Task<Void, Never>?
 
-    init(directory: URL, engine: AgentStateEngine) {
+    init(directory: URL, engine: AgentStateEngine, sender: AgentPushSender? = nil) {
         self.engine = engine
         file = directory.appendingPathComponent("notification-subscriptions.json")
-        sender = AgentPushSender(directory: directory)
+        self.sender = sender ?? AgentPushSender(directory: directory)
         do {
             if let stored = try ServicePrivateFiles.read(file, maximumBytes: Self.maximumBytes) {
                 queue = try JSONDecoder().decode(AgentNotificationQueue.self, from: stored)
@@ -155,6 +156,26 @@ struct AgentNotificationQueue: Codable, Equatable {
         }
         if drain == nil && !next.pending.isEmpty {
             drain = Task { [weak self] in await self?.deliverPending() }
+        }
+    }
+
+    func deliverDecision(_ route: GiteaDecisionRoute) async {
+        guard let binding = activeBinding, let token = pairingToken, let queue, queue.binding == binding,
+              route.publisherID == engine.state.configuration.publishing.publisherID,
+              let sealed = try? route.seal(pairingToken: token) else { return }
+        let now = Date()
+        for (id, device) in queue.devices where device.options.decisions == true {
+            guard !Task.isCancelled, activeBinding == binding,
+                  engine.state.configuration.publishing.enabled else { return }
+            guard self.queue?.devices[id] == device,
+                  now.timeIntervalSince(device.lastRegistered) < 30 * 24 * 60 * 60 else { continue }
+            let result = await sender.deliverDecision(sealed, token: device.options.deviceToken,
+                                                      environment: device.options.environment, at: now)
+            switch result {
+            case .accepted: log.info("APNs accepted a Gitea decision alert.")
+            case .invalidToken: log.info("APNs rejected the device registration for a Gitea decision alert.")
+            case .failed: log.error("APNs did not accept a Gitea decision alert.")
+            }
         }
     }
 

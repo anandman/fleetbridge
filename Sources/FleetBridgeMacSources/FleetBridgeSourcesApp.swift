@@ -57,7 +57,7 @@ private final class SourcesDelegate: NSObject, NSApplicationDelegate {
                     model.sourceStatus = await model.musicPublisher.refresh(startup: startup)
                     nextRead = clock.now.advanced(by: .seconds(3))
                 }
-                await model.musicPublisher.drainRequests()
+                await model.musicPublisher.drainRequests(startup: model.startup)
                 try? await Task.sleep(for: .milliseconds(500))
             }
         }

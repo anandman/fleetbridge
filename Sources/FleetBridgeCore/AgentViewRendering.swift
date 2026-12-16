@@ -45,7 +45,8 @@ public extension FleetBridgeSnapshot {
         return result
     }
     func currentBackgroundTaskIDs(hostID:String,session:AgentSession)->Set<String> {
-        let displayed=Dictionary(uniqueKeysWithValues:(session.background?.tasks ?? []).map{($0.id,$0.startedAt)})
+        guard let shown = session.background?.tasks, !shown.isEmpty else { return [] }
+        let displayed=Dictionary(uniqueKeysWithValues:shown.map{($0.id,$0.startedAt)})
         let tasks=state.feeds.values.filter(\.connected).compactMap(\.snapshot).filter{$0.host.id==hostID}
             .flatMap(\.sessions).filter{$0.id==session.id && $0.provider==session.provider}.flatMap{$0.background?.activeTasks ?? []}
         return Set(tasks.filter{displayed[$0.id]==$0.startedAt}.map(\.id))
@@ -68,20 +69,31 @@ public extension FleetBridgeSnapshot {
     }
     func decorate(_ agents:inout PublishedAgents,view:AgentView,local:Bool=false) {
         agents.controls=nil;agents.earlierControls=nil
-        guard local || state.configuration.publishing.allowAgentControls else {return}
+        let allowControls = local || state.configuration.publishing.allowAgentControls
         func decorate(_ row:PublishedAgentRow)->PublishedAgentRow {
             var copy=row
             let manual=state.blockedSessions.contains(row.id)
+            if manual { copy.showManualBlock() }
+            guard allowControls else { return copy }
             var allowed:[AgentControlAction]=[]
             if row.completionPending {allowed.append(.reviewDone)}
             if manual {allowed.append(.clearManualBlocked)}
             else if row.session.state != .blocked && row.session.goalBlocked != true {allowed.append(.markBlocked)}
-            if !allowed.isEmpty {copy.controls=PublishedAgentControls(revision:rowRevision(row,viewID:view.id),allowed:allowed)}
-            let tasks=currentBackgroundTaskIDs(hostID:row.hostID,session:row.session).sorted()
-            if row.connected,!tasks.isEmpty {copy.backgroundControls=PublishedBackgroundControls(revision:backgroundRevision(row,viewID:view.id),taskIDs:tasks)}
+            if !allowed.isEmpty {copy.controls=PublishedAgentControls(revision:rowRevision(copy,viewID:view.id),allowed:allowed)}
+            if row.connected {
+                let tasks=currentBackgroundTaskIDs(hostID:row.hostID,session:row.session).sorted()
+                if !tasks.isEmpty {
+                    copy.backgroundControls=PublishedBackgroundControls(revision:backgroundRevision(row,viewID:view.id),taskIDs:tasks)
+                }
+            }
             return copy
         }
         agents.rows=agents.rows.map(decorate);agents.earlierRows=agents.earlierRows?.map(decorate)
+        updateBulkControls(&agents, view: view)
+    }
+    public func updateBulkControls(_ agents: inout PublishedAgents, view: AgentView) {
+        agents.controls = nil
+        agents.earlierControls = nil
         if let earlier=agents.earlierRows,earlier.contains(where:{$0.completionPending}) {agents.earlierControls=PublishedAgentControls(revision:bulkRevision(earlier,viewID:view.id),allowed:[.reviewEarlierDone])}
         let represented=agents.rows+(agents.earlierRows ?? [])
         if represented.contains(where:{$0.completionPending}) {agents.controls=PublishedAgentControls(revision:bulkRevision(represented,viewID:view.id),allowed:[.reviewAllDone])}

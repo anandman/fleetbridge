@@ -4,15 +4,12 @@ import Foundation
 /// private registry; redirects never forward its separate administration key.
 public final class FleetBridgeClient:@unchecked Sendable {
     public let registry:ServiceRegistry
-    private let configuration:URLSessionConfiguration
+    private let transport: BoundedHTTPTransport
     public init(registry:ServiceRegistry,configuration:URLSessionConfiguration = .ephemeral)throws {
         guard registry.protocolVersion==FleetBridgeVersion.protocolVersion else {throw FleetBridgeError.unsupported}
         guard registry.isValid else {throw FleetBridgeError.invalid}
         self.registry=registry
-        self.configuration=configuration.copy() as! URLSessionConfiguration
-        self.configuration.urlCache=nil;self.configuration.httpShouldSetCookies=false
-        self.configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
-        self.configuration.timeoutIntervalForRequest=8;self.configuration.timeoutIntervalForResource=12
+        transport = BoundedHTTPTransport(configuration: configuration, requestTimeout: 8, resourceTimeout: 12)
     }
     public func status()async throws->ServiceStatus {
         let value=try JSONDecoder().decode(ServiceStatus.self,from:await request("v1/status"))
@@ -55,6 +52,10 @@ public final class FleetBridgeClient:@unchecked Sendable {
         _ = try await request("v1/weather", body: JSONEncoder().encode(locations))
     }
 
+    public func usage() async throws -> UsageFeed {
+        try UsageFeed.decode(await request("v1/usage", maximumBytes: UsageFeed.maximumBytes))
+    }
+
     public func weather() async throws -> [FleetWeatherReading] {
         try JSONDecoder().decode([FleetWeatherReading].self, from: await request("v1/weather"))
     }
@@ -70,72 +71,43 @@ public final class FleetBridgeClient:@unchecked Sendable {
         guard value.state.configuration.isValid,value.state.feeds.count<=129 else {throw FleetBridgeError.invalid}
         return value
     }
-    private func request(_ path:String,body:Data?=nil,action:Bool=false,musicAction:Bool=false)async throws->Data {
+    private func request(_ path:String,body:Data?=nil,action:Bool=false,musicAction:Bool=false,maximumBytes:Int=64 * 1024 * 1024)async throws->Data {
         guard body?.count ?? 0 <= 1024*1024 else {throw FleetBridgeError.oversized}
         var request=URLRequest(url:registry.adminURL.appendingPathComponent(path))
         request.setValue("Bearer "+registry.adminToken,forHTTPHeaderField:"Authorization")
         request.setValue("application/json",forHTTPHeaderField:"Accept")
         request.setValue("no-store",forHTTPHeaderField:"Cache-Control")
         if let body {request.httpMethod="POST";request.httpBody=body;request.setValue("application/json",forHTTPHeaderField:"Content-Type")}
-        let operation=ServiceFetchOperation(action:action,musicAction:musicAction)
-        return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation {operation.start(request,configuration:configuration,continuation:$0)}
-        } onCancel: {operation.cancel()}
-    }
-}
-
-private final class ServiceFetchOperation:NSObject,URLSessionDataDelegate,@unchecked Sendable {
-    private let action:Bool
-    private let musicAction:Bool
-    private let maximumBytes=64*1024*1024
-    private let lock=NSLock()
-    private var continuation:CheckedContinuation<Data,Error>?
-    private var session:URLSession?
-    private var bytes=Data()
-    private var cancelled=false
-    init(action:Bool,musicAction:Bool) {self.action=action;self.musicAction=musicAction;super.init()}
-    func start(_ request:URLRequest,configuration:URLSessionConfiguration,continuation:CheckedContinuation<Data,Error>) {
-        lock.lock();self.continuation=continuation
-        if cancelled {lock.unlock();finish(.failure(CancellationError()));return}
-        let session=URLSession(configuration:configuration,delegate:self,delegateQueue:nil)
-        self.session=session
-        let task=session.dataTask(with:request)
-        lock.unlock();task.resume()
-    }
-    func cancel() {lock.lock();cancelled=true;lock.unlock();finish(.failure(CancellationError()))}
-    private func finish(_ result:Result<Data,Error>) {
-        lock.lock();guard let continuation else {lock.unlock();return}
-        self.continuation=nil;let session=self.session;self.session=nil;bytes=Data();lock.unlock()
-        session?.invalidateAndCancel();continuation.resume(with:result)
-    }
-    func urlSession(_ session:URLSession,task:URLSessionTask,willPerformHTTPRedirection response:HTTPURLResponse,newRequest request:URLRequest,completionHandler:@escaping(URLRequest?)->Void) {completionHandler(nil)}
-    func urlSession(_ session:URLSession,dataTask:URLSessionDataTask,didReceive response:URLResponse,completionHandler:@escaping(URLSession.ResponseDisposition)->Void) {
-        guard let http=response as? HTTPURLResponse else {completionHandler(.cancel);finish(.failure(FleetBridgeError.invalid));return}
-        guard http.statusCode==200 else {
-            completionHandler(.cancel)
-            let error:Error
-            if musicAction {
-                switch http.statusCode {
-                case 400: error=FleetMusicError.invalid
-                case 403: error=FleetMusicError.disabled
-                case 409: error=FleetMusicError.changed
-                case 429: error=FleetMusicError.busy
-                default: error=FleetMusicError.unconfirmed
+        return try await transport.send(request, limits: .init(maximumBytes: maximumBytes,
+            invalid: FleetBridgeError.invalid, oversized: FleetBridgeError.oversized,
+            rejection: { status in
+                if musicAction {
+                    switch status {
+                    case 400: return FleetMusicError.invalid
+                    case 403: return FleetMusicError.disabled
+                    case 409: return FleetMusicError.changed
+                    case 429: return FleetMusicError.busy
+                    default: return FleetMusicError.unconfirmed
+                    }
                 }
-            } else if action {switch http.statusCode {case 409:error=AgentControlError.conflict;case 403:error=AgentControlError.disabled;case 400:error=AgentControlError.invalid;default:error=AgentControlError.unconfirmed}}
-            else {switch http.statusCode {case 409:error=FleetBridgeError.conflict;case 400:error=FleetBridgeError.invalid;case 413:error=FleetBridgeError.oversized;default:error=FleetBridgeError.unavailable}}
-            finish(.failure(error));return
-        }
-        guard response.expectedContentLength<=maximumBytes else {completionHandler(.cancel);finish(.failure(FleetBridgeError.oversized));return}
-        completionHandler(.allow)
-    }
-    func urlSession(_ session:URLSession,dataTask:URLSessionDataTask,didReceive data:Data) {
-        lock.lock();guard continuation != nil else {lock.unlock();return}
-        guard data.count<=maximumBytes-bytes.count else {lock.unlock();finish(.failure(FleetBridgeError.oversized));return}
-        bytes.append(data);lock.unlock()
-    }
-    func urlSession(_ session:URLSession,task:URLSessionTask,didCompleteWithError error:Error?) {
-        if error != nil {finish(.failure(action ? AgentControlError.unconfirmed : FleetBridgeError.unavailable));return}
-        lock.lock();let data=bytes;lock.unlock();finish(.success(data))
+                if action {
+                    switch status {
+                    case 400: return AgentControlError.invalid
+                    case 403: return AgentControlError.disabled
+                    case 409: return AgentControlError.conflict
+                    default: return AgentControlError.unconfirmed
+                    }
+                }
+                switch status {
+                case 400: return FleetBridgeError.invalid
+                case 409: return FleetBridgeError.conflict
+                case 413: return FleetBridgeError.oversized
+                default: return FleetBridgeError.unavailable
+                }
+            },
+            networkError: { _ in
+                if action { return AgentControlError.unconfirmed }
+                return FleetBridgeError.unavailable
+            }))
     }
 }

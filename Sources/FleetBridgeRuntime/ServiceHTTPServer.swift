@@ -74,16 +74,40 @@ public final class ServiceHTTPServer:@unchecked Sendable {
         queue.asyncAfter(deadline: .now() + seconds, execute: timeout)
         return timeout
     }
-    private func send(_ result:ServiceHTTPResult,head:Bool=false,to connection:NWConnection,timeout:DispatchWorkItem) {
-        connection.send(content:result.encoded(head:head),completion:.contentProcessed { [weak self] _ in
-            timeout.cancel();connection.cancel();self?.connections.removeValue(forKey:ObjectIdentifier(connection))
+    private func send(_ result: ServiceHTTPResult, head: Bool = false, keepAlive: Bool = false,
+                      requestsLeft: Int = 0, to connection: NWConnection, timeout: DispatchWorkItem) {
+        let isOpen = keepAlive && requestsLeft > 0 && result.status == 200
+        connection.send(content: result.encoded(head: head, keepAlive: isOpen), completion: .contentProcessed { [weak self] error in
+            timeout.cancel()
+            guard let self, error == nil, isOpen, self.connections[ObjectIdentifier(connection)] != nil else {
+                connection.cancel()
+                self?.connections.removeValue(forKey: ObjectIdentifier(connection))
+                return
+            }
+            // An idle client cannot keep a loopback slot open indefinitely.
+            let idle = self.startTimeout(for: connection, after: 2)
+            self.receive(connection, buffer: Data(), timeout: idle, requestsLeft: requestsLeft, idle: true)
         })
     }
-    private func receive(_ connection:NWConnection,buffer:Data,timeout:DispatchWorkItem) {
+
+    private func receive(_ connection: NWConnection, buffer: Data, timeout idleOrRequest: DispatchWorkItem, requestsLeft: Int = 16, idle: Bool = false) {
         let limit=16384+maximumBodyBytes
         connection.receive(minimumIncompleteLength:1,maximumLength:max(1,min(65536,limit+1-buffer.count))) { [weak self] data,_,finished,error in
             guard let self else {connection.cancel();return}
             let buffer=buffer+(data ?? Data())
+            if idle, buffer.isEmpty, finished || error != nil {
+                idleOrRequest.cancel()
+                connection.cancel()
+                self.connections.removeValue(forKey: ObjectIdentifier(connection))
+                return
+            }
+            let timeout: DispatchWorkItem
+            if idle, !buffer.isEmpty {
+                idleOrRequest.cancel()
+                timeout = self.startTimeout(for: connection, after: 5)
+            } else {
+                timeout = idleOrRequest
+            }
             do {
                 guard buffer.count<=limit else {throw ServiceHTTPError(status:413,message:"Request Too Large")}
                 if let request=try ServiceHTTPRequest.parse(buffer,maximumBodyBytes:self.maximumBodyBytes) {
@@ -98,10 +122,13 @@ public final class ServiceHTTPServer:@unchecked Sendable {
                     }
                     Task {
                         let result=await handler(request)
-                        self.queue.async {self.send(result,head:request.method=="HEAD",to:connection,timeout:deadline)}
+                        self.queue.async {
+                            self.send(result, head: request.method == "HEAD", keepAlive: request.supportsKeepAlive && !finished,
+                                      requestsLeft: requestsLeft - 1, to: connection, timeout: deadline)
+                        }
                     }
                 } else if finished || error != nil {self.send(ServiceHTTPResult(status:400,message:"Bad Request"),to:connection,timeout:timeout)}
-                else {self.receive(connection,buffer:buffer,timeout:timeout)}
+                else {self.receive(connection,buffer:buffer,timeout:timeout,requestsLeft:requestsLeft,idle:idle && buffer.isEmpty)}
             } catch let error as ServiceHTTPError {self.send(ServiceHTTPResult(status:error.status,message:error.message),to:connection,timeout:timeout)}
             catch {self.send(ServiceHTTPResult(status:400,message:"Bad Request"),to:connection,timeout:timeout)}
         }

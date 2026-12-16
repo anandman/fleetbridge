@@ -1,3 +1,4 @@
+import http.client
 """Real-process tests; explicitly supply a built FLEETBRIDGE_TEST_BINARY."""
 import datetime as dt
 import json
@@ -45,6 +46,12 @@ class ServiceProcessTests(unittest.TestCase):
         self.collector = self.root / "fixture_collector.py"
         self.collector.write_text("""import datetime as d,json,pathlib,sys
 root=pathlib.Path(__file__).parent
+if sys.argv[1] == 'usage-source':
+    usage=root/'usage-source.json'
+    count=root/'usage-count'
+    count.write_text(str(int(count.read_text())+1 if count.exists() else 1))
+    print(usage.read_text() if usage.exists() else '{"status":"disabled","providers":[]}')
+    sys.exit(0)
 if sys.argv[1] == 'now-playing-control':
     (root/'playback-action.json').write_text(json.dumps(sys.argv[2:]))
     print('{"status":"ok"}')
@@ -82,12 +89,13 @@ print(json.dumps({'schemaVersion':1,'host':{'id':'machine','name':'Fixture Mac',
                 "--collector", str(self.collector), "--mobile-token-file", str(self.token_file),
                 "--mobile-port", "0", "--poll-interval", "0.2"]
 
-    def start(self, binary=None):
+    def start(self, binary=None, *, mobile=True):
         self.output = (self.root / ("service-" + str(uuid.uuid4()) + ".log")).open("wb")
         self.process = subprocess.Popen(self.arguments(binary), stdout=self.output, stderr=subprocess.STDOUT,
                                         start_new_session=True)
-        self.wait(lambda: self.load_registry(), "service registry")
-        self.wait(lambda: self.feed()[1]["widgets"][0]["payload"]["rows"], "initial source snapshot")
+        self.wait(lambda: self.load_registry(require_mobile=mobile), "service registry")
+        if mobile:
+            self.wait(lambda: self.feed()[1]["widgets"][0]["payload"]["rows"], "initial source snapshot")
 
     def stop(self):
         if self.process is not None:
@@ -101,12 +109,12 @@ print(json.dumps({'schemaVersion':1,'host':{'id':'machine','name':'Fixture Mac',
         if getattr(self, "output", None):
             self.output.close()
 
-    def load_registry(self):
+    def load_registry(self, require_mobile=True):
         path = self.profile / "service.json"
         if not path.exists():
             return False
         value = json.loads(path.read_text())
-        if value.get("mobilePort"):
+        if value.get("mobilePort") or not require_mobile:
             self.registry = value
             return True
         return False
@@ -149,6 +157,138 @@ print(json.dumps({'schemaVersion':1,'host':{'id':'machine','name':'Fixture Mac',
         self.wait(lambda: self.feed()[1]["widgets"][0]["payload"]["sourceObservedAt"] > first,
                   "another collection after client exit")
         self.assertIsNone(self.process.poll())
+
+    def test_kept_alive_connection_reauthorizes_the_next_request(self):
+        self.start()
+        conn = http.client.HTTPConnection("127.0.0.1", self.registry["mobilePort"], timeout=6)
+        self.addCleanup(conn.close)
+        path = "/wokintosh/v1/widgets"
+        socket = None
+        for _ in range(2):
+            conn.request("GET", path, headers={"Authorization": "Bearer " + self.mobile})
+            response = conn.getresponse()
+            self.assertEqual(response.status, 200)
+            self.assertEqual(response.getheader("Connection"), "keep-alive")
+            response.read()
+            if socket is None:
+                socket = conn.sock
+            else:
+                self.assertIs(conn.sock, socket)
+        conn.request("GET", path, headers={"Authorization": "Bearer " + "B" * 43})
+        response = conn.getresponse()
+        self.assertEqual(response.status, 401)
+        self.assertEqual(response.getheader("Connection"), "close")
+        response.read()
+
+    def test_mobile_subscription_usage_remains_available_on_the_paired_route(self):
+        report = {"status": "ready", "providers": [{"name": "Claude", "provider": "claude", "unavailable": False,
+                    "observedAt": time.time(), "windows": [{"kind": "weekly", "label": "Weekly", "remaining": 78},
+                    {"kind": "opus-only", "label": "Opus only", "remaining": 44}]}]}
+        (self.root / "usage-source.json").write_text(json.dumps(report))
+        self.start()
+        port = self.registry["mobilePort"]
+        route = "/wokintosh/v1/usage"
+        self.assertEqual(self.request(port, route, "B" * 43)[0], 401)
+        self.assertEqual(self.request(self.registry["adminPort"], route, self.registry["adminToken"])[0], 404)
+        def ready():
+            status, feed = self.request(port, route, self.mobile)
+            return feed if status == 200 and feed["sources"] else None
+        feed = self.wait(ready, "CodexBar usage publication")
+        self.assertEqual(feed["publisherID"], self.feed()[1]["publisherID"])
+        source, = feed["sources"]
+        self.assertEqual(source["providers"], report["providers"])
+
+    def test_desktop_usage_reuses_one_collector_read_without_mobile_publishing(self):
+        state_file = self.profile / "state.json"
+        state = json.loads(state_file.read_text())
+        state["configuration"]["publishing"]["enabled"] = False
+        self.write_private(state_file, json.dumps(state))
+        report = {"status": "ready", "providers": [{"name": "Claude", "provider": "claude",
+                  "unavailable": False, "observedAt": time.time(),
+                  "windows": [{"kind": "weekly", "label": "Weekly", "remaining": 78}]}]}
+        (self.root / "usage-source.json").write_text(json.dumps(report))
+        self.start(mobile=False)
+        self.assertIsNone(self.registry.get("mobilePort"))
+        port, key = self.registry["adminPort"], self.registry["adminToken"]
+        counter = self.root / "usage-count"
+        self.assertEqual(self.request(port, "/v1/usage", self.mobile)[0], 401)
+        self.assertFalse(counter.exists())
+
+        def ready():
+            status, feed = self.request(port, "/v1/usage", key)
+            return feed if status == 200 and feed["sources"] else None
+
+        feed = self.wait(ready, "usage read by local dashboard")
+        self.assertEqual(feed["sources"][0]["providers"], report["providers"])
+        for _ in range(3):
+            self.assertEqual(self.request(port, "/v1/usage", key), (200, feed))
+        self.assertEqual(counter.read_text(), "1")
+
+    def test_mobile_rex_route_is_scoped_and_calls_the_matched_collector(self):
+        host = "12345678-1234-4234-8234-123456789001"
+        session = "12345678-1234-4234-8234-123456789002"
+        window = "window:12345678-1234-4234-8234-123456789003"
+        fixture = self.collector.read_text().replace("'id':'machine'", f"'id':'{host}'")
+        fixture = fixture.replace("'id':'fixture'", f"'id':'{session}'")
+        lookup = f"""if sys.argv[1:] == ['rex-target','--provider','codex','--session-id','{session}','--tab-on-host','{host}']:
+    print(json.dumps({{'windowID': '{window}'}}))
+    sys.exit(0)
+"""
+        self.collector.write_text(fixture.replace("root=pathlib.Path(__file__).parent", "root=pathlib.Path(__file__).parent\n" + lookup))
+        self.start()
+        _, feed = self.feed()
+        view = feed["widgets"][0]
+        route = {"publisherID": feed["publisherID"], "widgetID": view["id"],
+                 "rowID": f"36:{host}5:codex36:{session}"}
+        path, port = "/wokintosh/v1/rex-tab", self.registry["mobilePort"]
+        self.assertNotIn(window, json.dumps(feed))
+        self.assertEqual(self.request(port, path, "B" * 43, route)[0], 401)
+        self.assertEqual(self.request(port, path, self.mobile, dict(route, rowID="other")), (200, None))
+        self.assertEqual(self.request(port, path, self.mobile, route), (200, {"windowID": window}))
+
+    def test_manual_block_and_clear_mirror_rex_unread_after_authentication(self):
+        host = "12345678-1234-4234-8234-123456789001"
+        session = "12345678-1234-4234-8234-123456789002"
+        ledger = self.root / "rex-unread.jsonl"
+        fixture = self.collector.read_text().replace("'id':'machine'", f"'id':'{host}'")
+        fixture = fixture.replace("'id':'fixture'", f"'id':'{session}'")
+        observer = """if sys.argv[1] == 'rex-unread':
+    with (root/'rex-unread.jsonl').open('a') as ledger:
+        print(json.dumps(sys.argv[2:]), file=ledger)
+    sys.exit(0)
+"""
+        self.collector.write_text(fixture.replace("root=pathlib.Path(__file__).parent", "root=pathlib.Path(__file__).parent\n" + observer))
+        self.change_state("needsAttention")
+        self.start()
+        _, feed = self.feed()
+        view = feed["widgets"][0]
+        row, = view["payload"]["rows"]
+        mark = {"version": 1, "id": str(uuid.uuid4()), "issuedAt": stamp(),
+                "publisherID": feed["publisherID"], "widgetID": view["id"],
+                "rowID": f"36:{host}5:codex36:{session}", "action": "markBlocked",
+                "revision": row["controls"]["revision"]}
+        port, path = self.registry["mobilePort"], "/wokintosh/v1/agent-actions"
+        self.assertEqual(self.request(port, path, "B" * 43, mark)[0], 401)
+        self.assertFalse(ledger.exists())
+        status, blocked = self.request(port, path, self.mobile, mark)
+        self.assertEqual(status, 200)
+        blocked_row, = blocked["widgets"][0]["payload"]["rows"]
+        self.assertEqual(blocked_row["session"]["state"], "blocked")
+        self.assertEqual(self.request(port, path, self.mobile, mark)[0], 200)
+        self.wait(ledger.exists, "queued Rex unread action")
+        clear = dict(mark, id=str(uuid.uuid4()), issuedAt=stamp(), action="clearManualBlocked",
+                     revision=blocked_row["controls"]["revision"])
+        status, cleared = self.request(port, path, self.mobile, clear)
+        self.assertEqual(status, 200)
+        self.assertEqual(cleared["widgets"][0]["payload"]["rows"][0]["session"]["state"], "needsAttention")
+        def completed():
+            arguments = [json.loads(line) for line in ledger.read_text().splitlines() if line]
+            return arguments if len(arguments) >= 2 else None
+        calls = self.wait(completed, "ordered Rex mark and clear")
+        self.assertEqual([call[:-1] for call in calls], [
+            ["--provider", "codex", "--session-id", session, "--tab-on-host", host, "--unread", unread]
+            for unread in ("true", "false")])
+        self.assertTrue(all(call[-1].startswith("--client-label=") for call in calls))
 
     def test_restart_preserves_view_and_review_receipt(self):
         self.start()

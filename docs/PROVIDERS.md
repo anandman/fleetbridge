@@ -26,7 +26,7 @@ The installer adds a named `wokintosh-observer` entry to `~/.gemini/config/hooks
 - App: `~/.gemini/antigravity/brain/<conversation-id>/.system_generated/logs/transcript.jsonl`
 - CLI: `~/.gemini/antigravity-cli/brain/<conversation-id>/.system_generated/logs/transcript.jsonl`
 
-Wokintosh validates that path without opening the transcript. It never scans `antigravity-ide`, prompt bodies, artifacts or screenshots. A UUID and an existing transcript filename can establish that a conversation exists; the file's contents and modification time cannot prove lifecycle state. Such discovery starts as Unknown and supplies a placeholder title. Hook workspace metadata supplies the project name.
+Wokintosh validates that path without opening the transcript. It never scans `antigravity-ide`, prompt bodies, artifacts or screenshots. A UUID and an existing transcript filename can establish that a conversation exists; the file's contents and modification time cannot prove lifecycle state. Such discovery starts as Unknown. For existing conversations, the collector can read the saved title by UUID from Antigravity App or CLI’s local conversation-summary database. It uses only the title and modification time, with a placeholder when the database or title is unavailable. Hook workspace metadata supplies the project name.
 
 The installed command supplies the event name separately because the common payload does not identify it:
 

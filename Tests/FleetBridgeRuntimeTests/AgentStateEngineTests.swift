@@ -16,6 +16,19 @@ import FleetBridgeCore
         let snapshot=Snapshot(schemaVersion:1,host:HostInfo(id:"machine",name:"Fixture Mac",platform:"macos"),generatedAt:date,sessions:[session],system:SystemReading())
         return ["local":FeedStatus(name:"This Mac",snapshot:snapshot,refreshedAt:date)]
     }
+    func testWireFeedCacheExpiresAndTracksNewState() throws {
+        let engine = AgentStateEngine(state: initial())
+        try engine.ingest(feeds(), at: now)
+        let original = try engine.encodedFeed(at: now)
+        XCTAssertEqual(try engine.encodedFeed(at: now.addingTimeInterval(1)), original)
+        let expired = try engine.encodedFeed(at: now.addingTimeInterval(2))
+        XCTAssertNotEqual(expired, original)
+        try engine.ingest(feeds(.finished, at: now.addingTimeInterval(2)), at: now.addingTimeInterval(2))
+        let updated = try engine.encodedFeed(at: now.addingTimeInterval(2))
+        XCTAssertNotEqual(updated, expired)
+        XCTAssertEqual(try PublishedWidgetFeed.decode(updated).widgets.first?.agents?.rows.first?.session.state, .finished)
+    }
+
     func finished(_ engine:AgentStateEngine)throws {
         try engine.ingest(feeds(.working,at:now.addingTimeInterval(-1)),at:now.addingTimeInterval(-1))
         try engine.ingest(feeds(.finished),at:now)
@@ -98,6 +111,35 @@ import FleetBridgeCore
         XCTAssertTrue(restarted.state.blockedSessions.contains(row.id))
         XCTAssertTrue(restarted.state.completions.pending.isEmpty)
     }
+    func testOnlyCommittedManualActionsMirrorUnreadAndKeepTheAutomaticReason() throws {
+        var reject = false
+        let engine = AgentStateEngine(state: initial(), persist: { _ in
+            if reject { throw CocoaError(.fileWriteNoPermission) }
+        })
+        var changes: [Bool] = []
+        engine.didChangeManualBlock = { row, isBlocked in
+            XCTAssertEqual(row.session.id, "session")
+            XCTAssertEqual(engine.state.blockedSessions.contains(row.id), isBlocked)
+            changes.append(isBlocked)
+        }
+        try engine.ingest(feeds(.needsAttention), at: now)
+        let mark = try command(.markBlocked, engine: engine)
+        reject = true
+        XCTAssertThrowsError(try engine.apply(mark, at: now))
+        XCTAssertTrue(changes.isEmpty)
+        reject = false
+        try engine.apply(mark, at: now)
+        try engine.apply(mark, at: now)
+        XCTAssertEqual(changes, [true])
+        XCTAssertEqual(engine.rows(at: now).first?.session.state, .needsAttention)
+        XCTAssertEqual(try engine.feed(at: now).widgets.first?.agents?.rows.first?.session.state, .blocked)
+        let view = engine.state.configuration.views[0]
+        let clear = try command(.clearManualBlocked, engine: engine, view: view, local: true)
+        try engine.apply(clear, origin: .local(view), at: now)
+        XCTAssertEqual(changes, [true, false])
+        XCTAssertEqual(try engine.feed(at: now).widgets.first?.agents?.rows.first?.session.state, .needsAttention)
+    }
+
     func testFailedPersistenceDoesNotAcknowledgeOrMutateState()throws {
         var fail=false
         let engine=AgentStateEngine(state:initial(),persist:{_ in if fail {throw CocoaError(.fileWriteNoPermission)}})

@@ -109,6 +109,35 @@ class AdditionalProviderTests(unittest.TestCase):
         self.assertEqual(len(self.sessions()), 1)
         self.assertEqual(self.one()['state'], 'working')
 
+    @unittest.skipUnless(agent.sqlite3, 'SQLite support is optional')
+    def test_antigravity_saved_title_tracks_renames_without_changing_lifecycle(self):
+        self.ingest('antigravity', self.antigravity())
+        database = self.home / '.gemini/antigravity-cli/conversation_summaries.db'
+        database.parent.mkdir(parents=True, exist_ok=True)
+        unrelated = 'fac7dceb-f56b-4c9e-92c1-074b1375b02c'
+        writer = agent.sqlite3.connect(database)
+        self.addCleanup(writer.close)
+        writer.execute('PRAGMA journal_mode=WAL')
+        writer.execute('CREATE TABLE conversation_summaries '
+                       '(conversation_id TEXT PRIMARY KEY, title TEXT, preview TEXT, last_modified_time TEXT)')
+        writer.execute('INSERT INTO conversation_summaries VALUES (?, ?, ?, ?)',
+                       (unrelated, 'Never publish this row', 'PRIVATE PREVIEW', NOW.isoformat()))
+        writer.execute('INSERT INTO conversation_summaries VALUES (?, ?, ?, ?)',
+                       (IDENTITY, '', 'PRIVATE PREVIEW', NOW.isoformat()))
+        writer.commit()
+
+        original = self.one()
+        self.assertEqual(original['title'], f'project · {IDENTITY[:6]}')
+        writer.execute('UPDATE conversation_summaries SET title=? WHERE conversation_id=?', ('Named conversation', IDENTITY))
+        writer.commit()
+        renamed = self.one()
+        self.assertEqual(renamed, dict(original, title='Named conversation'))
+
+        writer.execute('UPDATE conversation_summaries SET title=? WHERE conversation_id=?', ('New name', IDENTITY))
+        writer.commit()
+        self.assertEqual(self.one(), dict(original, title='New name'))
+        self.assertNotIn('PRIVATE', json.dumps(self.sessions()))
+
     def test_antigravity_transcript_mtime_does_not_override_real_hook_lifecycle(self):
         event = self.antigravity()
         path = Path(event['transcriptPath']); path.parent.mkdir(parents=True)

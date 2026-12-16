@@ -78,6 +78,28 @@ final class MusicMailboxTests: XCTestCase {
     }
 
     @MainActor
+    func testPausePublishesThePlayerPositionBeforeAcknowledging() async throws {
+        let files = try makeFiles()
+        try files.save(.init(enabled: true, allowControls: true))
+        let source = RecordingMusic(playingReadbacksAfterPause: 2)
+        let publisher = MusicPublisher(files: files, source: source)
+        await publisher.refresh(startup: .atLogin)
+        let capability = try XCTUnwrap(publishedMusic(in: files)["controlID"] as? String)
+        try request(in: files, target: capability, expiry: Date().addingTimeInterval(4).timeIntervalSince1970, includeObservation: true)
+        await publisher.drainRequests(startup: .atLogin)
+        let reply = try readResponse(in: files)
+        XCTAssertEqual(reply["status"] as? String, "ok")
+        let observed = try XCTUnwrap(reply["music"] as? [String: Any])
+        XCTAssertEqual(observed["isPlaying"] as? Bool, false)
+        XCTAssertEqual(observed["position"] as? Double, 27.5)
+        let published = try publishedMusic(in: files)
+        XCTAssertEqual(published["isPlaying"] as? Bool, false)
+        XCTAssertEqual(published["position"] as? Double, 27.5)
+        let actions = await source.actions
+        XCTAssertEqual(actions, [.pause])
+    }
+
+    @MainActor
     func testRevokingThenReenablingControlsInvalidatesAnInFlightRequest() async throws {
         let files = try makeFiles()
         try files.save(.init(enabled: true, allowControls: true))
@@ -226,13 +248,14 @@ final class MusicMailboxTests: XCTestCase {
     }
 
     private func request(in files: SourceFiles, id: String? = nil, target: String? = nil,
-                         expiry: Double? = nil, local: Bool? = nil) throws {
+                         expiry: Double? = nil, local: Bool? = nil, includeObservation: Bool? = nil) throws {
         let id = id ?? self.id
         var object: [String: Any] = [
             "version": 1, "id": id, "target": target ?? self.target,
             "action": "pause", "expiresAt": expiry ?? now.timeIntervalSince1970 + 4
         ]
         if let local { object["local"] = local }
+        if let includeObservation { object["includeObservation"] = includeObservation }
         try files.write(JSONSerialization.data(withJSONObject: object), named: id + ".request", limit: 2048)
     }
 
@@ -253,11 +276,20 @@ final class MusicMailboxTests: XCTestCase {
 private actor RecordingMusic: MusicReading {
     var actions: [MusicAction] = []
     private var beforeAction: (@Sendable () -> Void)?
+    private var playingReadbacksAfterPause: Int
+
+    init(playingReadbacksAfterPause: Int = 0) {
+        self.playingReadbacksAfterPause = playingReadbacksAfterPause
+    }
 
     func beforeAction(_ block: @escaping @Sendable () -> Void) { beforeAction = block }
 
     func read() -> MusicReadingResult {
-        let info = NowPlayingInfo(title: "Playing now", artist: "Test artist", album: "Test album", isPlaying: true, duration: 80, status: "Playing")
+        let playing = actions.last != .pause || playingReadbacksAfterPause > 0
+        if actions.last == .pause, playingReadbacksAfterPause > 0 { playingReadbacksAfterPause -= 1 }
+        let info = NowPlayingInfo(title: "Playing now", artist: "Test artist", album: "Test album",
+                                  isPlaying: playing, position: playing ? 22 : 27.5, duration: 80,
+                                  status: playing ? "Playing" : "Paused")
         return .ready(info, identity: .init(persistentID: "test", info: info), artwork: nil)
     }
 

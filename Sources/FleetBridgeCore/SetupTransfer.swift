@@ -114,3 +114,36 @@ public struct DashboardSetup:Codable,Equatable,Sendable {
         return result
     }
 }
+
+extension DashboardSetup {
+    private enum CodingKeys: String, CodingKey {
+        case format, version, kind, widgets, usageWidgets, textScale, snapToGrid, remoteHosts, machines
+    }
+
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        format = try values.decode(String.self, forKey: .format)
+        version = try values.decode(Int.self, forKey: .version)
+        kind = try values.decode(SetupExportKind.self, forKey: .kind)
+        let legacy = try values.decode([Widget].self, forKey: .widgets)
+        let usage = try values.decodeIfPresent([StoredUsageWidget].self, forKey: .usageWidgets) ?? []
+        widgets = StoredUsageWidget.merge(usage, into: legacy)
+        textScale = try values.decode(Double.self, forKey: .textScale)
+        snapToGrid = try values.decode(Bool.self, forKey: .snapToGrid)
+        remoteHosts = try values.decode([RemoteHost].self, forKey: .remoteHosts)
+        machines = try values.decode([SetupMachineReference].self, forKey: .machines)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var values = encoder.container(keyedBy: CodingKeys.self)
+        try values.encode(format, forKey: .format)
+        try values.encode(version, forKey: .version)
+        try values.encode(kind, forKey: .kind)
+        try values.encode(widgets.filter { $0.kind != .usage }, forKey: .widgets)
+        try values.encodeIfPresent(StoredUsageWidget.entries(in: widgets), forKey: .usageWidgets)
+        try values.encode(textScale, forKey: .textScale)
+        try values.encode(snapToGrid, forKey: .snapToGrid)
+        try values.encode(remoteHosts, forKey: .remoteHosts)
+        try values.encode(machines, forKey: .machines)
+    }
+}

@@ -116,12 +116,34 @@ final class PhoneFeedClientTests:XCTestCase {
         XCTAssertEqual(decoded.music.first?.duration, 604800)
     }
 
+    func testMusicActionReturnsTheRequestedHostsObservation() async throws {
+        let publisher = UUID()
+        let command = MobileMusicCommand(publisherID: publisher, command: FleetMusicCommand(hostID: "host",
+                                         controlID: "2e6e9164-e77c-4dd5-80a6-488d021028bd", action: .pause))
+        let observedAt = Date()
+        let valid = DeviceWidgetMusic(hostID: "host", name: "Music Mac", observedAt: observedAt, state: .ready,
+                                      title: "Song", position: 27.25, duration: 120)
+        PhoneFixtureProtocol.status = 200
+        PhoneFixtureProtocol.bytes = try DeviceWidgetFeed(publisherID: publisher, generatedAt: observedAt, music: [valid]).encoded()
+        let receipt = try await client().performMusic(command, pairing: pairing())
+        XCTAssertEqual(receipt?.music, [valid])
+
+        PhoneFixtureProtocol.bytes = try DeviceWidgetFeed(publisherID: UUID(), generatedAt: observedAt, music: [valid]).encoded()
+        do {
+            try await client().performMusic(command, pairing: pairing())
+            XCTFail("Accepted a music observation from another publisher")
+        } catch {
+            XCTAssertEqual(error as? FleetMusicError, .unconfirmed)
+        }
+    }
+
     func testMusicActionUsesPrivatePostAndOnly401RevokesPairing() async throws {
         let command = MobileMusicCommand(publisherID: UUID(), command: FleetMusicCommand(hostID: "host",
                                          controlID: "2e6e9164-e77c-4dd5-80a6-488d021028bd", action: .pause))
         PhoneFixtureProtocol.status = 200
         PhoneFixtureProtocol.bytes = Data("{\"status\":\"ok\"}".utf8)
-        try await client().performMusic(command, pairing: pairing())
+        let legacy = try await client().performMusic(command, pairing: pairing())
+        XCTAssertNil(legacy)
         let request = try XCTUnwrap(PhoneFixtureProtocol.lastRequest)
         XCTAssertEqual(request.url?.path, "/wokintosh/v1/music-actions")
         XCTAssertEqual(request.httpMethod, "POST")

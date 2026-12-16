@@ -4,7 +4,12 @@ public enum PhoneConnectionState:String,Codable,Sendable {case unpaired,current,
 public struct PhoneCacheStatus:Codable,Equatable,Sendable {
     public let state:PhoneConnectionState
     public let lastFetchedAt:Date?
-    public init(state:PhoneConnectionState,lastFetchedAt:Date?=nil) {self.state=state;self.lastFetchedAt=lastFetchedAt}
+    public let publisherID: UUID?
+    public init(state: PhoneConnectionState, lastFetchedAt: Date? = nil, publisherID: UUID? = nil) {
+        self.state = state
+        self.lastFetchedAt = lastFetchedAt
+        self.publisherID = publisherID
+    }
 }
 
 public struct PhoneSnapshotCache:Sendable {
@@ -23,10 +28,11 @@ public struct PhoneSnapshotCache:Sendable {
     }
     public func store(_ feed:PublishedWidgetFeed,fetchedAt:Date)throws {
         try writePrivate(feed.encoded(),to:feedURL)
-        try writeStatus(PhoneCacheStatus(state:.current,lastFetchedAt:fetchedAt))
+        try writeStatus(PhoneCacheStatus(state: .current, lastFetchedAt: fetchedAt, publisherID: feed.publisherID))
     }
     public func markUnavailable()throws {
-        try writeStatus(PhoneCacheStatus(state:.offline,lastFetchedAt:status().lastFetchedAt))
+        let previous = status()
+        try writeStatus(PhoneCacheStatus(state: .offline, lastFetchedAt: previous.lastFetchedAt, publisherID: previous.publisherID))
     }
     public func requirePairing()throws {
         if FileManager.default.fileExists(atPath:feedURL.path) {try FileManager.default.removeItem(at:feedURL)}

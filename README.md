@@ -26,7 +26,7 @@ First migration backs up legacy client inputs privately, preserves the publisher
 
 The service has two authenticated **loopback-only** listeners:
 
-- Mobile: `127.0.0.1:8787`, existing `/wokintosh/v1/widgets` and `/wokintosh/v1/agent-actions` routes, plus `/wokintosh/v1/notifications`, `/wokintosh/v1/device-widgets`, and `/wokintosh/v1/music-actions` for paired devices. Publish only over private Tailscale Serve HTTPS 9443. No Funnel. Publishing and remote bookkeeping controls are opt-in.
+- Mobile: `127.0.0.1:8787`, existing `/wokintosh/v1/widgets` and `/wokintosh/v1/agent-actions` routes, plus `/wokintosh/v1/notifications`, `/wokintosh/v1/device-widgets`, `/wokintosh/v1/music-actions`, and `/wokintosh/v1/widget-refresh` for paired devices. Publish only over private Tailscale Serve HTTPS 9443. No Funnel. Publishing and remote bookkeeping controls are opt-in.
 - Local administration: an ephemeral loopback port and a separate random credential in private `data/service.json`. The phone key cannot read administration/state/configuration or install collectors. Never expose this port through Serve.
 
 Existing Tailscale configuration and pairing continue to work after migration. Credentials stay in Keychain. Bootstrap, registry, cache and state files are private; do not share them or commit them. The CLI `status` output omits credentials. Feed 1 MiB/action 16 KiB/admin-request 1 MiB limits and stale/idempotent action checks are enforced. State commits finish before successful acknowledgement. A disconnected source retains its original observation time and is reported offline.
@@ -56,6 +56,36 @@ On the hub, select the sources in Wokintosh **Settings → iPhone & iPad**. The 
 To supply calendars on a Mac, open FleetBridge Sources on that Mac, connect Calendar, and grant full Calendar access when asked. Choose which calendars to share through the collector. Widgets on the same Mac can display locally available calendars without enabling sharing. Remote snapshots contain only selected calendars and upcoming event titles and times. The FleetBridge Sources login item continues collection when Wokintosh is closed.
 
 Add or edit a Weather widget in Wokintosh to choose a location and units. FleetBridge remembers those choices privately and reads forecasts in the background. The weather provider receives the chosen location or search terms when a forecast or place lookup is requested.
+
+## Commandore automatic widget refresh
+
+On iOS and iPadOS 26 or later, a paired device can opt in to automatic Home Screen widget refresh. FleetBridge uses the existing APNs configuration to send a content-changed signal for Agent list changes, track or playback changes, and System health or pressure changes. It groups changes per device. The signal contains only an invalidation. Agent, music, and machine readings are fetched over the private tailnet feed. WidgetKit continues to schedule timeline refreshes and decides when to deliver signals.
+
+## Opening mobile sessions in Rex
+
+On iPhone and iPad, **Rex when available** uses an authenticated lookup for one session in a published Agent list. The source collector checks the live session association and returns a tab identifier only when the tab contains that one pane. The service leaves Rex targets out of the widget feed. The device uses its installed Rex app and existing Rex host connections. Update the source collector to 2.1.11 or later for this lookup.
+
+## Gitea issue publishing
+
+Enroll Gitea project boards with an owner-only `gitea-issues.json` in the FleetBridge service data directory. Use file mode `0600` and a dedicated Gitea token with read access to the enrolled projects. Keep the file outside your source checkout. For example:
+
+```json
+{
+  "origin": "https://gitea.example.com",
+  "token": "YOUR_READ_ONLY_FEED_TOKEN",
+  "feedPathPrefix": "/feeds/commandore",
+  "decisionAssignee": "owner-login",
+  "boards": [
+    {"owner": "team", "projectID": 1, "name": "Team Operations"},
+    {"owner": "team", "repository": "app", "projectID": 2, "name": "Application"}
+  ]
+}
+```
+
+Use `feedPathPrefix` when a server-gated issue feed serves the Gitea column and issue endpoints under a prefix. Requests and the feed credential go to that prefix. Issue links still use the canonical `origin`. Omit the prefix for a direct Gitea API token and omit `repository` for an organization board. FleetBridge recognizes the coordination columns Needs Anand, Ready, Doing, Waiting, and Done. Needs Anand includes open issues assigned to `decisionAssignee`. A project-sourced issue opens at its canonical repository URL. FleetBridge polls approximately every 30 seconds and serves its read-only view to paired Commandore clients. A poll failure keeps the previous view marked offline. Remove the enrollment file to stop sharing.
+
+Commandore’s Needs Anand Decisions toggle opts that device into a generic Lock Screen alert independent of its widget filters. The first successful poll establishes a baseline. Subsequent transitions into the decision list alert once per opted-in device. Gitea decides when an issue drops off the list through its column, assignee, or open state. FleetBridge sends the sealed route through APNs and does not submit issue comments or change workflow status.
+
 
 ## Commandore push notifications
 
@@ -100,3 +130,9 @@ Collector snapshots can also be read directly:
     ssh example-host '~/.local/bin/wokintosh-agent snapshot --json'
 
 See [provider setup](docs/PROVIDERS.md), [LICENSE](LICENSE) and [third-party notices](THIRD_PARTY_NOTICES.md). Initially extracted from anandman/wokintosh at 8466f16b0fc8f8f3a2ae798313383f100ee82ac5. The collector archive includes a SHA-256 manifest.
+
+### CodexBar subscription usage
+
+With FleetBridge private publishing enabled, run `wokintosh-agent usage-source enable` on a collector that has CodexBar. Commandore shows the active account’s quota windows for each enabled provider, including model-specific windows supplied by CodexBar. The FleetBridge hub checks the source every five minutes. `wokintosh-agent usage-source disable` withdraws that collector’s readings.
+
+If the CodexBar menu shows quota but its CLI cannot read the provider from SSH, CodexBar can publish a private local quota cache with its `shareUsageWithCLI` setting. FleetBridge uses eligible cached readings when an enabled provider’s CLI query fails or returns only Antigravity’s offline conversation count. Cached quota windows retain their original observation time. See the [CodexBar SSH session guide](https://github.com/steipete/CodexBar/blob/main/docs/cli.md#ssh-sessions-macos).

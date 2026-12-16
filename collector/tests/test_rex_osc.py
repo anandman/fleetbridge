@@ -49,6 +49,8 @@ class RexTests(unittest.TestCase):
         self.available = True
         self.proc = ('100', DOMAIN)
         self.block = BLOCK
+        self.window = 'window:12345678-1234-4234-8234-123456789007'
+        self.other_pane = None
         self.addCleanup(patch.stopall)
 
     def start_fixture(self):
@@ -63,9 +65,14 @@ class RexTests(unittest.TestCase):
         if command == ['ls', '--json']:
             return {'sessions': [{'session_id': SID}]}
         if command == ['block', 'ls', '-s', SID, '--json']:
-            return {'blocks': [{'block_id': self.block, 'creator_name': 'com.superlogical.terminal'}]}
+            panes = [{'block_id': self.block, 'window_id': self.window, 'creator_name': 'com.superlogical.terminal'}]
+            if self.other_pane:
+                panes.append(self.other_pane)
+            return {'blocks': panes}
         if command == ['block', 'call', '-b', BLOCK, 'program_status']:
             return {'records': self.records}
+        if self.other_pane and command == ['block', 'call', '-b', self.other_pane['block_id'], 'program_status']:
+            return {'records': []}
         if command == ['block', 'call', '-b', BLOCK, 'process']:
             return {'foreground': {'pid': self.foreground, 'user_id': os.getuid()}, 'ancestors': []}
         self.fail(f'unexpected Rex call: {command}')
@@ -99,6 +106,50 @@ class RexTests(unittest.TestCase):
         self.assertIsNone(agent.make_snapshot(self.home, self.state, NOW, rex_lookup=('claude', OTHER)))
         self.foreground = PID + 1
         self.assertIsNone(agent.make_snapshot(self.home, self.state, NOW, rex_lookup=('claude', CLAUDE)))
+
+    def test_mobile_tab_requires_the_published_host_and_one_pane(self):
+        self.hook('claude', CLAUDE)
+        self.claude_registry(CLAUDE)
+        self.records = [status('working')]
+        self.start_fixture()
+        (self.state / 'host-id').write_text(OTHER)
+        args = (self.home, self.state, NOW, 'claude', CLAUDE)
+        self.assertIsNone(agent.mobile_rex_tab(*args, CODEX))
+        self.assertEqual(agent.mobile_rex_tab(*args, OTHER), self.window)
+        self.other_pane = {'block_id': 'block:12345678-1234-4234-8234-123456789008',
+                           'window_id': self.window, 'creator_name': 'com.superlogical.terminal'}
+        self.assertIsNone(agent.mobile_rex_tab(*args, OTHER))
+
+    def test_unread_targets_only_the_verified_mac_client_and_exact_pane(self):
+        self.hook('claude', CLAUDE)
+        self.claude_registry(CLAUDE)
+        self.records = [status('working')]
+        self.start_fixture()
+        (self.state / 'host-id').write_text(OTHER)
+        self.other_pane = {'block_id': 'block:12345678-1234-4234-8234-123456789008',
+                           'window_id': self.window, 'creator_name': 'com.superlogical.terminal'}
+        client_id = 'client:12345678-1234-4234-8234-123456789009'
+        mac = {'client_id': client_id, 'info': {'kind': 'app', 'platform': 'macos', 'label': 'Fleet Mac'}}
+        ios = {'client_id': client_id.replace('009', '010'), 'info': dict(mac['info'], platform='ios')}
+        clients = [mac, ios]
+        original = agent.rex_json.side_effect
+        agent.rex_json.side_effect = lambda command, deadline: (
+            {'clients': clients} if command == ['client', 'ls', '--json'] else original(command, deadline))
+        args = (self.home, self.state, NOW, 'claude', CLAUDE)
+        with patch.object(agent, 'rex_output', return_value=b'') as send:
+            for unread in (True, False):
+                self.assertTrue(agent.set_rex_unread(*args, OTHER, 'Fleet Mac', unread))
+                send.assert_called_once()
+                self.assertEqual(send.call_args.args[0], ['-C', client_id, 'do', 'client.tab.unread',
+                    'window_id=' + self.window, 'block_id=' + BLOCK, 'unread=' + str(unread).lower()])
+                send.reset_mock()
+            self.assertFalse(agent.set_rex_unread(*args, CODEX, 'Fleet Mac', True))
+            self.foreground = PID + 1
+            self.assertFalse(agent.set_rex_unread(*args, OTHER, 'Fleet Mac', True))
+            self.foreground = PID
+            clients.append(dict(mac, client_id=client_id.replace('009', '011')))
+            self.assertFalse(agent.set_rex_unread(*args, OTHER, 'Fleet Mac', True))
+            send.assert_not_called()
 
     def test_terminal_work_from_the_just_finished_turn_cannot_hide_monitoring(self):
         self.hook('claude', CLAUDE, seconds=-5,
@@ -180,6 +231,34 @@ class RexTests(unittest.TestCase):
             self.hook('codex', CODEX, 'SessionStart', seconds=-20)
         self.records = [status('working', app='codex')]
         self.assertEqual(self.snapshot()[CODEX]['state'], 'working')
+
+    def test_codex_permission_hook_uses_working_until_exact_terminal_confirmation(self):
+        self.start_fixture()
+        with patch.object(agent, 'rex_hook_binding', return_value={
+                'block': BLOCK, 'pid': PID, 'start': '100', 'domain': DOMAIN}):
+            self.hook('codex', CODEX, 'SessionStart', -20)
+            self.hook('codex', CODEX, 'PermissionRequest', -5)
+        self.hook('codex', OTHER, 'PermissionRequest', -5)
+
+        # The terminal can stay Working throughout automatic review.
+        self.records = [status('working', app='codex', delta=-6)]
+        self.assertEqual(self.snapshot()[CODEX]['state'], 'working')
+
+        # A record from before the current tool request cannot revive an old prompt.
+        self.records = [status('blocked', app='codex', kind='permission', delta=-6)]
+        self.assertEqual(self.snapshot()[CODEX]['state'], 'working')
+
+        self.records = [status('blocked', app='codex', kind='permission', delta=1)]
+        for second in (2, 3):
+            rows = self.snapshot(second)
+            self.assertEqual((rows[CODEX]['state'], rows[CODEX]['activity'], rows[CODEX]['updatedAt']),
+                             ('needsAttention', 'Approval needed', at(1)))
+            self.assertEqual(rows[OTHER]['state'], 'working')
+
+        self.records = [status('working', app='codex', delta=4)]
+        self.assertEqual(self.snapshot(5)[CODEX]['state'], 'working')
+        self.hook('codex', CODEX, 'Stop', 6)
+        self.assertEqual(self.snapshot(7)[CODEX]['state'], 'finished')
 
     def test_rex_matches_claude_by_live_identity_and_respects_fallback(self):
         self.hook('claude', CLAUDE)

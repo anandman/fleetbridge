@@ -151,6 +151,61 @@ class BackgroundTests(unittest.TestCase):
         self.log(child,'.codex/sessions/child.jsonl')
         snap=agent.make_snapshot(self.root,self.root/'state',NOW+timedelta(seconds=5));s=next(x for x in snap['sessions'] if x['id']=='parent')
         self.assertEqual(s['state'],'finished');self.assertEqual(s['updatedAt'],at(4))
+    def test_claude_finished_sidecar_reconciles_an_unknown_child_without_hiding_new_work(self):
+        import os
+        parent = "12345678-1234-4234-8234-123456789001"
+        workspace = ".claude/projects/example"
+        self.log([dict(self.claude("user"), sessionId=parent),
+                  dict(self.stop(2), sessionId=parent)], f"{workspace}/{parent}.jsonl")
+        child_record = dict(self.claude("assistant", 3, message={"stop_reason": "tool_use"}), sessionId=parent)
+        child = self.log([child_record], f"{workspace}/{parent}/subagents/agent-fixture.jsonl")
+        sidecar = child.with_suffix(".meta.json")
+        state = self.root / "state"
+
+        def snapshot(seconds):
+            return next(row for row in agent.make_snapshot(self.root, state, NOW+timedelta(seconds=seconds))["sessions"]
+                        if row["id"] == parent)
+
+        self.assertEqual(snapshot(60*60)["state"], "unknown")
+        sidecar.write_text(json.dumps({"finished": True, "description": "PRIVATE"}))
+        os.utime(sidecar, (NOW.timestamp()+4, NOW.timestamp()+4))
+        finished = snapshot(60*60+1)
+        self.assertEqual(finished["state"], "finished")
+        self.assertEqual(finished["background"]["tasks"][0]["status"], "completed")
+        self.assertNotIn("PRIVATE", json.dumps(finished))
+
+        child_record["timestamp"] = at(60*60+2)
+        child.write_text(json.dumps(child_record)+"\n")
+        self.assertEqual(snapshot(60*60+3)["state"], "working")
+
+    def test_claude_compaction_summary_does_not_create_a_new_turn_or_keep_cached_fake_work(self):
+        rows = [self.claude('user'), self.stop(10),
+                self.claude('user', 20, isCompactSummary=True, isVisibleInTranscriptOnly=True)]
+        previous = {"version": 1, "foregroundState": "unknown", "foregroundUpdatedAt": at(20), "tasks": []}
+        finished = agent.read_claude(self.log(rows), NOW+timedelta(hours=1), previous)
+        self.assertEqual((finished['state'], finished['updatedAt']), ('finished', at(10)))
+        rows.append(self.claude('user', 30))
+        resumed = agent.read_claude(self.log(rows), NOW+timedelta(seconds=31), previous)
+        self.assertEqual((resumed['state'], resumed['updatedAt']), ('working', at(30)))
+
+    def test_exact_finished_marker_can_close_cached_task_from_outside_child_scan(self):
+        import os
+        parent = "12345678-1234-4234-8234-123456789001"
+        parent_path = self.log([dict(self.stop(2), sessionId=parent)], parent+".jsonl")
+        child = self.log([dict(self.claude("assistant", 3), sessionId=parent)],
+                         f"{parent}/subagents/agent-fixture.jsonl")
+        sidecar = child.with_suffix(".meta.json")
+        sidecar.write_text(json.dumps({"finished": True}))
+        os.utime(child, (NOW.timestamp()+3, NOW.timestamp()+3))
+        os.utime(sidecar, (NOW.timestamp()+4, NOW.timestamp()+4))
+        session = agent.base_session(parent, 'claude', '', NOW)
+        session['background'] = {"version":1,"foregroundState":"finished","foregroundUpdatedAt":at(2),"tasks":[{
+            "id":"fixture","kind":"subagent","status":"unknown","label":"Fixture",
+            "startedAt":at(1),"updatedAt":at(3),"observedAt":at(3)}]}
+        agent.finish_uncertain_claude_helpers(session, parent_path, NOW+timedelta(seconds=5))
+        self.assertEqual(session['background']['tasks'][0]['status'], 'ended')
+        self.assertEqual(agent.finalize(session, NOW+timedelta(seconds=5))['state'], 'finished')
+
     def test_helper_wait_propagates_without_marking_parent_done(self):
         self.log([self.claude('user'),self.stop()],'.claude/projects/example/parent.jsonl')
         event={'session_id':'session','agent_id':'helper','hook_event_name':'PermissionRequest'}

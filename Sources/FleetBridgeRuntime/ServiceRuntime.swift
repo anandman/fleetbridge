@@ -14,7 +14,10 @@ import FleetBridgeMacTransport
     private let adminToken:String
     private let polling:ServicePolling
     private let weather: WeatherService
+    private let usage: CodexBarUsagePolling
+    private let gitea: GiteaIssuePolling
     private let notifications: AgentNotificationDelivery
+    private let widgetRefresh: WidgetRefreshDelivery
     private var adminServer:ServiceHTTPServer?
     private var mobileServer:ServiceHTTPServer?
     private var adminPort:UInt16=0
@@ -36,8 +39,20 @@ import FleetBridgeMacTransport
         self.credentials=credentials;requestedMobilePort=mobilePort;recoveryInterval=max(0.1,min(8,pollInterval))
         adminToken=try ServicePrivateFiles.randomToken()
         polling=ServicePolling(engine:engine,collector:collector,interval:pollInterval)
-        notifications = AgentNotificationDelivery(directory: self.directory, engine: engine)
+        let pushSender = AgentPushSender(directory: self.directory)
+        notifications = AgentNotificationDelivery(directory: self.directory, engine: engine, sender: pushSender)
+        widgetRefresh = WidgetRefreshDelivery(directory: self.directory, sender: pushSender)
+        engine.didCommit = { [weak widgetRefresh] snapshot, now in
+            widgetRefresh?.observe(snapshot, at: now)
+        }
+        engine.didChangeManualBlock = { [weak polling] row, unread in
+            polling?.mirrorManualBlock(row, unread: unread)
+        }
         weather = WeatherService(directory: self.directory)
+        usage = CodexBarUsagePolling(engine: engine, collector: collector)
+        gitea = GiteaIssuePolling(engine: engine, directory: self.directory) { [weak notifications] route in
+            await notifications?.deliverDecision(route)
+        }
         polling.didIngest = { [weak notifications] snapshot, now in
             notifications?.observe(snapshot, at: now)
         }
@@ -51,6 +66,10 @@ import FleetBridgeMacTransport
         try store.save(engine.state)
         let router=ServiceRouter(engine:engine,interface:.admin,token:adminToken)
         router.weatherService = weather
+        router.usageFeed = { [weak usage] in
+            guard let usage else { throw FleetBridgeError.unavailable }
+            return try usage.encodedFeed(local: true)
+        }
         router.statusProvider={ [weak self] in self?.status }
         router.pairingProvider={ [weak self] in
             guard let self else {throw FleetBridgeError.unavailable}
@@ -76,6 +95,8 @@ import FleetBridgeMacTransport
         catch {connectionProblem="Private publishing could not be started"}
         try saveRegistry();polling.start()
         weather.start()
+        usage.start()
+        gitea.start()
         recoveryTask=Task { [weak self] in
             while !Task.isCancelled {
                 guard let interval=self?.recoveryInterval else {return}
@@ -98,7 +119,10 @@ import FleetBridgeMacTransport
         if let server=mobileServer {await server.stop()};mobileServer=nil
         await polling.stop()
         await weather.stop()
+        await gitea.stop()
+        await usage.stop()
         await notifications.shutdown()
+        await widgetRefresh.shutdown()
         if let saved=try? ServiceRegistryFile.load(directory:directory),saved.instanceID==instanceID {
             try? FileManager.default.removeItem(at:directory.appendingPathComponent("service.json"))
         }
@@ -150,6 +174,7 @@ import FleetBridgeMacTransport
         guard !shuttingDown else {return}
         guard engine.state.configuration.publishing.enabled else {
             notifications.activate(token: nil)
+            widgetRefresh.activate(token: nil, publisherID: engine.state.configuration.publishing.publisherID)
             if let server=mobileServer {await server.stop()}
             mobileServer=nil;mobilePort=nil;runningMobileToken=nil;connectionProblem=nil;return
         }
@@ -162,10 +187,23 @@ import FleetBridgeMacTransport
         if mobileServer != nil,runningMobileToken==token {return}
         if let server=mobileServer {
             notifications.activate(token: nil)
+            widgetRefresh.activate(token: nil, publisherID: engine.state.configuration.publishing.publisherID)
             await server.stop()
         }
         mobileServer=nil;mobilePort=nil;runningMobileToken=nil
         let router=ServiceRouter(engine:engine,interface:.mobile,token:token)
+        router.usageFeed = { [weak usage] in
+            guard let usage else { throw FleetBridgeError.unavailable }
+            return try usage.encodedFeed()
+        }
+        router.giteaFeed = { [weak gitea] in
+            guard let gitea else { throw FleetBridgeError.unavailable }
+            return try gitea.encodedFeed()
+        }
+        router.onWidgetRefreshRegistration = { [weak self] registration, now in
+            guard let self, self.runningMobileToken == token else { throw FleetBridgeError.unavailable }
+            return try self.widgetRefresh.register(registration, at: now)
+        }
         router.onNotificationRegistration = { [weak self] registration, now in
             guard let self, self.runningMobileToken == token else { throw FleetBridgeError.unavailable }
             return try self.notifications.register(registration, at: now)
@@ -178,10 +216,19 @@ import FleetBridgeMacTransport
             let port=try await server.start()
             mobileServer=server;mobilePort=port;runningMobileToken=token;connectionProblem=nil
             notifications.activate(token: token)
+            widgetRefresh.activate(token: token, publisherID: account)
         } catch {await server.stop();throw error}
     }
     private func mobileRequest(_ request: ServiceHTTPRequest, router: ServiceRouter, token: String) async -> ServiceHTTPResult {
         guard !shuttingDown else { return ServiceHTTPResult(status: 503, message: "Unavailable") }
+        if request.isMobileRexLookup {
+            return await router.respondToMobileRexLookup(request) { route in
+                guard self.runningMobileToken == token else { return nil }
+                let link = await self.polling.resolveMobileRexTab(route)
+                guard !self.shuttingDown, self.runningMobileToken == token else { return nil }
+                return link
+            }
+        }
         if request.isMobileMusicAction {
             return await router.respondToMobileMusicControl(request) { command, target in
                 try await polling.controlMobileNowPlaying(command, target: target) {

@@ -188,9 +188,10 @@ final class DeviceWidgetTests: XCTestCase {
         let route = "/wokintosh/v1/music-actions"
         var dispatched: [MobileMusicCommand] = []
         var targets: [String] = []
-        let perform: (MobileMusicCommand, String) async throws -> Void = { command, target in
+        let perform: (MobileMusicCommand, String) async throws -> Bool = { command, target in
             dispatched.append(command)
             targets.append(target)
+            return false
         }
         let valid = await mobile.respondToMobileMusicControl(request("POST", route, body: body), at: now, perform: perform)
         XCTAssertEqual(valid.status, 200)
@@ -237,6 +238,47 @@ final class DeviceWidgetTests: XCTestCase {
         XCTAssertEqual(engine.state.configuration.publishing.deviceWidgets, DeviceWidgetPublishing())
     }
 
+    func testPlaybackReadbackPublishesBeforeTheFleetPollAndSurvivesAnOlderPoll() async throws {
+        let now = Date(timeIntervalSince1970: floor(Date().timeIntervalSince1970) + 0.75)
+        var state = fixture(at: now.addingTimeInterval(-0.5))
+        state.feeds["local"]?.snapshot?.sharedSources?.musicSharing = .controls
+        state.configuration.publishing.deviceWidgets = DeviceWidgetPublishing(musicHostIDs: ["local-host"],
+                                                                                allowMusicControls: true)
+        let engine = AgentStateEngine(state: state)
+        let music = SharedMusic(info: NowPlayingInfo(title: "Local song", position: 17.25, duration: 120, updatedAt: now),
+                                available: true, at: now, controlID: controlID)
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .custom { date, encoder in
+            var value = encoder.singleValueContainer()
+            try value.encode(date.ISO8601Format(.init(includingFractionalSeconds: true)))
+        }
+        let payload = String(decoding: try encoder.encode(music), as: UTF8.self)
+        let reply = String(decoding: try JSONEncoder().encode(["status": "ok", "music": payload]), as: UTF8.self)
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let collector = directory.appendingPathComponent("collector.py")
+        try ("import sys\nsys.stdout.write(" + String(decoding: try JSONEncoder().encode(reply), as: UTF8.self)
+             + ")\n").write(to: collector, atomically: true, encoding: .utf8)
+
+        let polling = ServicePolling(engine: engine, collector: collector)
+        let command = MobileMusicCommand(publisherID: state.configuration.publishing.publisherID,
+                                         command: FleetMusicCommand(hostID: "local-host", controlID: controlID, action: .pause))
+        let optedIn = MobileMusicCommand(publisherID: command.publisherID, command: command.command, includeObservation: true)
+        let mobile = ServiceRouter(engine: engine, interface: .mobile, token: token)
+        let result = await mobile.respondToMobileMusicControl(
+            request("POST", "/v1/music-actions", body: try JSONEncoder().encode(optedIn)), at: now
+        ) { try await polling.controlMobileNowPlaying($0, target: $1) {} }
+        XCTAssertEqual(result.status, 200)
+        let published = try DeviceWidgetFeed.decode(result.body)
+        XCTAssertEqual(published.music.first?.position, 17.25)
+        XCTAssertEqual(published.music.map(\.hostID), ["local-host"])
+
+        try engine.ingest(state.feeds, at: now)
+        let afterPoll = try DeviceWidgetRouting.feed(in: engine.state, at: now)
+        XCTAssertEqual(afterPoll.music.first?.position, 17.25)
+    }
+
     func testDispatchRechecksHostSelectionBeforeStartingCollector() async throws {
         let current = Date()
         var state = fixture(at: current)
@@ -252,9 +294,69 @@ final class DeviceWidgetTests: XCTestCase {
             var config = engine.state.configuration
             config.publishing.deviceWidgets?.musicHostIDs = []
             try engine.updateConfiguration(config, expectedRevision: config.revision)
-            try await polling.controlMobileNowPlaying(command, target: target) { }
+            return try await polling.controlMobileNowPlaying(command, target: target) { }
         }
         XCTAssertEqual(result.status, 403)
+    }
+
+    func testWidgetRefreshFingerprintsIgnoreRoutinePollsAndIncludeThreeKinds() throws {
+        var state = fixture()
+        state.configuration.publishing.deviceWidgets = .init(musicHostIDs: ["remote-host"], systemHostIDs: ["local-host"])
+        let engine = AgentStateEngine(state: state)
+        var configuration = engine.state.configuration
+        let index = try XCTUnwrap(configuration.views.indices.first)
+        configuration.views[index].published = true
+        try engine.updateConfiguration(configuration, expectedRevision: configuration.revision)
+        var feeds = engine.state.feeds
+        let remote = try XCTUnwrap(state.configuration.machines.first).id.uuidString
+        let kinds = Set(WidgetRefreshKind.allCases)
+        func current() -> [WidgetRefreshKind: Data] { WidgetRefreshContent.fingerprints(in: engine.snapshot, kinds: kinds, at: now) }
+        let original = current()
+        XCTAssertEqual(Set(original.keys), kinds)
+        feeds["local"]?.snapshot?.system.cpuPercent = 39
+        feeds["local"]?.snapshot?.sessions[0].updatedAt = now.addingTimeInterval(1)
+        feeds[remote]?.snapshot?.sharedSources?.music?.updatedAt = now.addingTimeInterval(1)
+        try engine.ingest(feeds, at: now)
+        XCTAssertEqual(current(), original)
+
+        feeds["local"]?.snapshot?.sessions[0].state = .needsAttention
+        try engine.ingest(feeds, at: now)
+        let needsYou = current()
+        XCTAssertNotEqual(needsYou[.agents], original[.agents])
+        XCTAssertEqual(needsYou[.system], original[.system])
+        XCTAssertEqual(needsYou[.nowPlaying], original[.nowPlaying])
+
+        feeds[remote]?.snapshot?.sharedSources?.music?.title = "Next song"
+        feeds["local"]?.snapshot?.system.cpuPercent = 95
+        try engine.ingest(feeds, at: now)
+        XCTAssertNotEqual(current()[.nowPlaying], needsYou[.nowPlaying])
+        XCTAssertNotEqual(current()[.system], needsYou[.system])
+    }
+
+    func testWidgetRefreshRegistrationRequiresPrivatePairingAndMatchesPublisher() throws {
+        let engine = AgentStateEngine(state: fixture())
+        let mobile = ServiceRouter(engine: engine, interface: .mobile, token: token)
+        let admin = ServiceRouter(engine: engine, interface: .admin, token: token)
+        var registered: [WidgetRefreshRegistration] = []
+        mobile.onWidgetRefreshRegistration = { registration, _ in
+            registered.append(registration)
+            return WidgetRefreshReceipt(registered: true, deliveryConfigured: true)
+        }
+        let registration = WidgetRefreshRegistration(
+            publisherID: engine.state.configuration.publishing.publisherID, deviceID: UUID(), revision: 1,
+            options: WidgetRefreshOptions(deviceToken: String(repeating: "a1", count: 32), environment: .sandbox,
+                                          kinds: Set(WidgetRefreshKind.allCases)))
+        let body = try JSONEncoder().encode(registration)
+        let path = "/wokintosh/v1/widget-refresh"
+        XCTAssertEqual(mobile.respond(to: request("POST", path, auth: "wrong", body: body), at: now).status, 401)
+        XCTAssertEqual(admin.respond(to: request("POST", path, body: body), at: now).status, 404)
+        let wrong = WidgetRefreshRegistration(publisherID: UUID(), deviceID: registration.deviceID, revision: 1,
+                                              options: registration.options)
+        XCTAssertEqual(mobile.respond(to: request("POST", path, body: try JSONEncoder().encode(wrong)), at: now).status, 403)
+        let response = mobile.respond(to: request("POST", path, body: body), at: now)
+        XCTAssertEqual(response.status, 200)
+        XCTAssertEqual(try JSONDecoder().decode(WidgetRefreshReceipt.self, from: response.body).registered, true)
+        XCTAssertEqual(registered, [registration])
     }
 
     private func fixture(at timestamp: Date? = nil) -> FleetBridgeState {

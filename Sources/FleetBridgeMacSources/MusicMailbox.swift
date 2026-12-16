@@ -69,6 +69,7 @@ struct MusicRequest: Decodable, Sendable {
     let action: MusicAction
     let expiresAt: TimeInterval
     let local: Bool?
+    let includeObservation: Bool?
 
     static func isUUID(_ value: String) -> Bool {
         UUID(uuidString: value)?.uuidString.lowercased() == value
@@ -134,14 +135,17 @@ struct MusicMailbox {
         return claimed
     }
 
-    func complete(_ claim: ClaimedMusicRequest, with status: MusicResponseStatus) throws {
+    func complete(_ claim: ClaimedMusicRequest, with status: MusicResponseStatus, reading: SharedMusic? = nil) throws {
         struct Response: Encodable {
             var version = 1
             let id: String
             let status: MusicResponseStatus
+            let music: SharedMusic?
         }
         defer { files.remove(claim.id + ".processing") }
-        let response = try JSONEncoder().encode(Response(id: claim.id, status: status))
-        try files.write(response, named: claim.id + ".response", limit: 1024)
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .musicTimestamp
+        let response = try encoder.encode(Response(id: claim.id, status: status, music: reading))
+        try files.write(response, named: claim.id + ".response", limit: 16 * 1024)
     }
 }

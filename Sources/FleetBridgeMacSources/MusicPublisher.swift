@@ -72,19 +72,27 @@ final class MusicPublisher {
     }
 
     @discardableResult func refresh(startup: MusicStartup) async -> String {
+        await readAndPublish(startup: startup).status
+    }
+
+    private func readAndPublish(startup: MusicStartup, verifying request: MusicRequest? = nil,
+                                revision: String? = nil) async -> (status: String, reading: SharedMusic?) {
         guard let settings = try? files.settingsSnapshot(), settings.settings.enabled else {
             capability = nil
             discardCatalogArtwork()
             files.clearMusicPublications()
-            return "Apple Music is disconnected"
+            return ("Apple Music is disconnected", nil)
+        }
+        if let request, !settings.settings.permits(request) || settings.revision != revision {
+            return ("Apple Music settings changed", nil)
         }
         let read = await source.read()
-        guard !Task.isCancelled else { return "Apple Music refresh canceled" }
+        guard !Task.isCancelled else { return ("Apple Music refresh canceled", nil) }
         guard let latest = try? files.settingsSnapshot(), latest.settings.enabled, latest.revision == settings.revision else {
             capability = nil
             discardCatalogArtwork()
             files.clearMusicPublications()
-            return "Apple Music settings changed"
+            return ("Apple Music settings changed", nil)
         }
 
         let now = Date()
@@ -121,13 +129,19 @@ final class MusicPublisher {
             sharedSaved = publish(music, named: "music.json", at: now, startup: startup)
         }
         if !localSaved && (!latest.settings.shareMusic || !sharedSaved) { capability = nil }
-        return localSaved && sharedSaved ? music.status : "Unable to publish Apple Music for FleetBridge"
+        let status = localSaved && sharedSaved ? music.status : "Unable to publish Apple Music for FleetBridge"
+        guard let request, music.available, !music.title.isEmpty,
+              (request.action == .play && music.isPlaying) || (request.action == .pause && !music.isPlaying),
+              request.local == true ? localSaved : sharedSaved else { return (status, nil) }
+        if request.local == true { music.controlID = capability?.id }
+        music.artworkBase64 = nil
+        return (status, music)
     }
 
     private func publish(_ music: SharedMusic, named name: String, at now: Date, startup: MusicStartup) -> Bool {
         do {
             let encoder = JSONEncoder()
-            encoder.dateEncodingStrategy = .iso8601
+            encoder.dateEncodingStrategy = .musicTimestamp
             let snapshot = SharedSourcesSnapshot(generatedAt: now, music: music, musicStartup: startup)
             try files.write(encoder.encode(snapshot), named: name, limit: 256 * 1024)
             return true
@@ -172,27 +186,55 @@ final class MusicPublisher {
         catalogTask = nil
     }
 
-    func drainRequests() async {
+    func drainRequests(startup: MusicStartup = .unknown) async {
         for claim in mailbox.claim() {
-            let status = await resolve(claim)
-            try? mailbox.complete(claim, with: status)
+            let (status, reading) = await resolve(claim, startup: startup)
+            try? mailbox.complete(claim, with: status, reading: reading)
         }
     }
 
-    private func resolve(_ claim: ClaimedMusicRequest) async -> MusicResponseStatus {
-        guard let request = claim.request else { return .denied }
+    private func resolve(_ claim: ClaimedMusicRequest, startup: MusicStartup) async
+        -> (MusicResponseStatus, SharedMusic?) {
+        guard let request = claim.request else { return (.denied, nil) }
         guard let settings = try? files.settingsSnapshot(), settings.settings.permits(request) else {
-            return .denied
+            return (.denied, nil)
         }
         guard let capability, capability.id == request.target, capability.revision == settings.revision else {
-            return .unavailable
+            return (.unavailable, nil)
         }
-        return await source.perform(request.action, for: capability.identity) { [files] in
+        let status = await source.perform(request.action, for: capability.identity) { [files] in
             // Re-read on the execution side of the last await, after Music is checked.
             guard let latest = try? files.settingsSnapshot(), latest.settings.permits(request),
                   latest.revision == settings.revision,
                   request.isValid(id: claim.id, now: Date()) else { return .denied }
             return nil
+        }
+        guard status == .ok, request.action == .play || request.action == .pause else { return (status, nil) }
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: .seconds(1))
+        repeat {
+            let observation = await readAndPublish(startup: startup, verifying: request, revision: settings.revision)
+            guard request.includeObservation == true else { break }
+            if let reading = observation.reading { return (status, reading) }
+
+            // Apple Music can acknowledge Pause before its player state changes.
+            guard clock.now < deadline, request.isValid(id: claim.id, now: Date()),
+                  let latest = try? files.settingsSnapshot(), latest.revision == settings.revision,
+                  latest.settings.permits(request) else { break }
+            let nextRead = min(deadline, clock.now.advanced(by: .milliseconds(125)))
+            do { try await clock.sleep(until: nextRead) } catch { break }
+        } while clock.now < deadline && request.isValid(id: claim.id, now: Date())
+        return (status, nil)
+    }
+}
+
+extension JSONEncoder.DateEncodingStrategy {
+    static var musicTimestamp: Self {
+        .custom { date, encoder in
+            var value = encoder.singleValueContainer()
+            // Retain subsecond precision for comparing a command observation with background polls.
+            let fractional = encoder.codingPath.last?.stringValue == "updatedAt"
+            try value.encode(date.ISO8601Format(.init(includingFractionalSeconds: fractional)))
         }
     }
 }

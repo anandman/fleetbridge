@@ -238,6 +238,26 @@ class NowPlayingTests(unittest.TestCase):
         self.assertLessEqual(request['expiresAt'], time.time() + 4)
         self.assertEqual(list(self.sources.glob('*.response')), [])
 
+    def test_control_returns_the_reading_from_the_command_response(self):
+        self.set_settings(allow_controls=True)
+        self.publish_music(controlID=TARGET, isPlaying=True, position=12)
+        paused = dict(json.loads((self.sources / 'music.json').read_text())['music'],
+                      isPlaying=False, position=14.25)
+
+        def answer(_interval):
+            request = next(self.sources.glob('*.request'))
+            write_private(request.with_suffix('.response'), {
+                'version': 1, 'id': request.stem, 'status': 'ok', 'music': paused,
+            })
+
+        with patch.object(agent.time, 'sleep', side_effect=answer):
+            code, result = self.invoke('now-playing-control', 'pause', TARGET)
+        self.assertEqual(code, 0)
+        self.assertEqual(result['status'], 'ok')
+        reading = json.loads(result.get('music', '{}'))
+        self.assertIs(reading.get('isPlaying'), False)
+        self.assertEqual(reading.get('position'), 14.25)
+
     def test_mpris_scopes_controls_to_current_unique_player(self):
         self.check_mpris_targets('unix:path=/fictional/bus,guid=012345678901234567890123456789ab')
 
@@ -341,6 +361,49 @@ class NowPlayingTests(unittest.TestCase):
             self.assertEqual(calls.call_count, 1)
             replies = [json.loads((self.sources / (rid + '.response')).read_text())['status'] for rid in ids]
             self.assertCountEqual(replies, ['ok', 'unavailable'])
+
+    def test_linux_pause_reports_the_position_read_after_the_command(self):
+        self.set_settings(allow_controls=True)
+        client = agent.LinuxNowPlayingSource(self.home)
+        address = 'unix:path=/fictional/bus'
+        daemon_id = '635c0d84dadf4475aba349de3743ff1f'
+        owner = ':1.7'
+        player = (address, daemon_id, MUSIC_NAME, owner)
+        metadata = {
+            'xesam:title': typed('s', 'Test Song'), 'mpris:trackid': typed('o', '/fixture/first'),
+            'mpris:length': typed('x', 120_000_000),
+        }
+        paused = False
+
+        def sample(_deadline):
+            playback = 'Paused' if paused else 'Playing'
+            properties = {'CanControl': typed('b', True), 'CanPause': typed('b', True),
+                          'Position': typed('x', 19_250_000 if paused else 12_000_000)}
+            return address, [(player, properties, playback, metadata)]
+
+        def pause(*_args):
+            nonlocal paused
+            paused = True
+            return b''
+
+        with patch.object(agent, 'mpris_players', side_effect=sample), \
+                patch.object(agent, 'mpris_owner', return_value=owner), \
+                patch.object(agent, 'mpris_daemon_id', return_value=daemon_id), \
+                patch.object(agent, 'mpris_call', side_effect=pause) as calls:
+            client.poll()
+            music = agent.read_shared_sources(self.home, self.now)['music']
+            write_private(self.sources / (REQUEST + '.request'), {
+                'version': 1, 'id': REQUEST, 'target': music['controlID'],
+                'action': 'pause', 'expiresAt': time.time() + 2, 'includeObservation': True,
+            })
+            client.poll()
+
+        self.assertEqual(calls.call_count, 1)
+        response = json.loads((self.sources / (REQUEST + '.response')).read_text())
+        self.assertEqual(response['status'], 'ok')
+        self.assertIs(response['music']['isPlaying'], False)
+        self.assertEqual(response['music']['position'], 19.25)
+        self.assertEqual(agent.read_shared_sources(self.home, self.now)['music'], response['music'])
 
     def test_mpris_session_bus_failure_publishes_unavailable(self):
         self.set_settings(allow_controls=True)
