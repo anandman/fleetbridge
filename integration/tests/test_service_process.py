@@ -135,8 +135,10 @@ print(json.dumps({'schemaVersion':1,'host':{'id':'machine','name':'Fixture Mac',
 
     def request(self, port, path, token, body=None):
         data = json.dumps(body).encode() if body is not None else None
-        request = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=data,
-            headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"})
+        headers = {"Content-Type": "application/json"}
+        if token is not None:
+            headers["Authorization"] = "Bearer " + token
+        request = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=data, headers=headers)
         try:
             with urllib.request.urlopen(request, timeout=3) as response:
                 return response.status, json.load(response)
@@ -146,6 +148,36 @@ print(json.dumps({'schemaVersion':1,'host':{'id':'machine','name':'Fixture Mac',
 
     def feed(self):
         return self.request(self.registry["mobilePort"], "/wokintosh/v1/widgets", self.mobile)
+
+    def test_only_selected_widget_feeds_can_be_read_without_pairing(self):
+        state_file = self.profile / "state.json"
+        state = json.loads(state_file.read_text())
+        state["configuration"]["publishing"]["deviceWidgets"] = {"systemHostIDs": ["machine"]}
+        self.write_private(state_file, json.dumps(state))
+        access_file = self.profile / "widget-read-access.json"
+        self.write_private(access_file, json.dumps({"withoutToken": ["device-widgets"]}))
+        self.start()
+        mobile_port = self.registry["mobilePort"]
+        path = "/wokintosh/v1/device-widgets"
+        status, feed = self.request(mobile_port, path, None)
+        self.assertEqual(status, 200)
+        self.assertEqual(feed["systems"][0]["cpuPercent"], 42)
+        paired_status, paired_feed = self.request(mobile_port, path, self.mobile)
+        self.assertEqual(paired_status, 200)
+        self.assertEqual(paired_feed["systems"][0]["cpuPercent"], feed["systems"][0]["cpuPercent"])
+        self.assertEqual(self.request(mobile_port, "/v1/device-widgets", None)[0], 200)
+        for protected in ("widgets", "usage", "gitea-issues", "pairing", "state"):
+            self.assertEqual(self.request(mobile_port, f"/wokintosh/v1/{protected}", None)[0], 401)
+        for action in ("device-widgets", "agent-actions", "music-actions", "notifications", "widget-refresh", "rex-tab"):
+            self.assertEqual(self.request(mobile_port, f"/wokintosh/v1/{action}", None, {})[0], 401)
+        self.assertEqual(self.request(self.registry["adminPort"], "/v1/device-widgets", None)[0], 401)
+        self.assertEqual(self.feed()[0], 200)
+
+        self.stop()
+        self.write_private(access_file, json.dumps({"withoutToken": ["device-widgets", "invalid-feed"]}))
+        self.start()
+        self.assertEqual(self.request(self.registry["mobilePort"], path, None)[0], 401)
+        self.assertEqual(self.request(self.registry["mobilePort"], path, self.mobile)[0], 200)
 
     def test_feed_updates_after_a_short_lived_client_exits(self):
         self.start()
