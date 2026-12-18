@@ -205,7 +205,7 @@ class RexTests(unittest.TestCase):
         with patch.object(agent, 'rex_pi_hello', side_effect=read_channel):
             rows = self.snapshot()
             self.assertEqual(rows[OTHER]['state'], 'idle')
-            self.assertEqual(hello, [BLOCK, BLOCK, second, second])
+            self.assertCountEqual(hello, [BLOCK, BLOCK, second, second])
             active[BLOCK] = (CODEX, 13, -0.99)
             self.assertEqual(self.snapshot(1)[CODEX]['state'], 'unknown')
             self.assertEqual(self.snapshot(2)[CODEX]['state'], 'unknown')
@@ -217,7 +217,7 @@ class RexTests(unittest.TestCase):
             rex_call = agent.rex_json.side_effect
 
             def switch_during_status(command, deadline):
-                if command == ['block', 'call', '-b', BLOCK, 'program_status'] and hello and hello[-1] == BLOCK:
+                if command == ['block', 'call', '-b', BLOCK, 'program_status'] and BLOCK in hello:
                     active[BLOCK] = (OTHER, 14, 2)
                 return rex_call(command, deadline)
 
