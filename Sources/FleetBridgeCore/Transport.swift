@@ -32,7 +32,7 @@ public enum RemoteCommand {
     }
 
     public static func rexTabLookup(provider: String, sessionID: String, hostID: String) -> [String]? {
-        guard ["claude", "codex", "antigravity", "opencode"].contains(provider),
+        guard ["claude", "codex", "antigravity", "opencode", "pi"].contains(provider),
               let session = UUID(uuidString: sessionID), let host = UUID(uuidString: hostID) else { return nil }
         return ["rex-target", "--provider", provider, "--session-id", session.uuidString.lowercased(),
                 "--tab-on-host", host.uuidString.lowercased()]

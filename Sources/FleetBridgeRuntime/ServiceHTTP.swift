@@ -77,6 +77,21 @@ public struct ServiceHTTPResult:Sendable {
 
 public enum ServiceInterface:Sendable {case mobile,admin}
 
+enum MobileWidgetFeed: String, Decodable {
+    case agents = "widgets"
+    case deviceWidgets = "device-widgets"
+    case issues = "gitea-issues"
+    case usage
+
+    init?(_ request: ServiceHTTPRequest) {
+        guard request.method == "GET" || request.method == "HEAD" else { return nil }
+        let path = request.path
+        let prefix = path.hasPrefix("/wokintosh/") ? "/wokintosh/v1/" : "/v1/"
+        guard path.hasPrefix(prefix) else { return nil }
+        self.init(rawValue: String(path.dropFirst(prefix.count)))
+    }
+}
+
 /// Interface selection belongs to the listener, never to an incoming request.
 @MainActor public final class ServiceRouter {
     private let engine:AgentStateEngine
@@ -92,30 +107,34 @@ public enum ServiceInterface:Sendable {case mobile,admin}
     var weatherService: WeatherService?
     var usageFeed: (() throws -> Data)?
     var giteaFeed: (() throws -> Data)?
+    var tokenFreeWidgetFeeds: Set<MobileWidgetFeed> = []
     public init(engine:AgentStateEngine,interface:ServiceInterface,token:String) {self.engine=engine;self.interface=interface;self.token=token}
     public func respond(to request:ServiceHTTPRequest,at now:Date=Date())->ServiceHTTPResult {
-        guard authorized(request) else {return reply(401,"Unauthorized")}
+        let widgetFeed = interface == .mobile ? MobileWidgetFeed(request) : nil
+        guard widgetFeed.map(tokenFreeWidgetFeeds.contains) == true || authorized(request) else {
+            return reply(401,"Unauthorized")
+        }
         do {
             switch interface {
             case .mobile:
-                if ["GET","HEAD"].contains(request.method),["/v1/widgets","/wokintosh/v1/widgets"].contains(request.path) {
-                    guard engine.state.configuration.publishing.enabled else {return reply(503,"Publishing Unavailable")}
-                    return reply(200,"OK",try engine.encodedFeed(at: now))
-                }
-                if ["GET", "HEAD"].contains(request.method), ["/v1/device-widgets", "/wokintosh/v1/device-widgets"].contains(request.path) {
-                    return reply(200, "OK", try DeviceWidgetRouting.feed(in: engine.state, at: now).encoded())
-                }
-                if ["GET", "HEAD"].contains(request.method), ["/v1/gitea-issues", "/wokintosh/v1/gitea-issues"].contains(request.path) {
-                    guard engine.state.configuration.publishing.enabled, let giteaFeed else {
-                        return reply(503, "Publishing Unavailable")
+                if let widgetFeed {
+                    switch widgetFeed {
+                    case .agents:
+                        guard engine.state.configuration.publishing.enabled else { return reply(503, "Publishing Unavailable") }
+                        return reply(200, "OK", try engine.encodedFeed(at: now))
+                    case .deviceWidgets:
+                        return reply(200, "OK", try DeviceWidgetRouting.feed(in: engine.state, at: now).encoded())
+                    case .issues:
+                        guard engine.state.configuration.publishing.enabled, let giteaFeed else {
+                            return reply(503, "Publishing Unavailable")
+                        }
+                        return reply(200, "OK", try giteaFeed())
+                    case .usage:
+                        guard engine.state.configuration.publishing.enabled, let usageFeed else {
+                            return reply(503, "Publishing Unavailable")
+                        }
+                        return reply(200, "OK", try usageFeed())
                     }
-                    return reply(200, "OK", try giteaFeed())
-                }
-                if ["GET", "HEAD"].contains(request.method), ["/v1/usage", "/wokintosh/v1/usage"].contains(request.path) {
-                    guard engine.state.configuration.publishing.enabled, let usageFeed else {
-                        return reply(503, "Publishing Unavailable")
-                    }
-                    return reply(200, "OK", try usageFeed())
                 }
                 if request.method == "POST", ["/v1/widget-refresh", "/wokintosh/v1/widget-refresh"].contains(request.path) {
                     guard request.body.count <= WidgetRefreshRegistration.maximumBytes else { return reply(413, "Request Too Large") }

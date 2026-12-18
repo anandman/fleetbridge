@@ -24,12 +24,24 @@ First migration backs up legacy client inputs privately, preserves the publisher
 
 ## Interfaces and privacy
 
-The service has two authenticated **loopback-only** listeners:
+The service has two **loopback-only** listeners:
 
 - Mobile: `127.0.0.1:8787`, existing `/wokintosh/v1/widgets` and `/wokintosh/v1/agent-actions` routes, plus `/wokintosh/v1/notifications`, `/wokintosh/v1/device-widgets`, `/wokintosh/v1/music-actions`, and `/wokintosh/v1/widget-refresh` for paired devices. Publish only over private Tailscale Serve HTTPS 9443. No Funnel. Publishing and remote bookkeeping controls are opt-in.
 - Local administration: an ephemeral loopback port and a separate random credential in private `data/service.json`. The phone key cannot read administration/state/configuration or install collectors. Never expose this port through Serve.
 
 Existing Tailscale configuration and pairing continue to work after migration. Credentials stay in Keychain. Bootstrap, registry, cache and state files are private; do not share them or commit them. The CLI `status` output omits credentials. Feed 1 MiB/action 16 KiB/admin-request 1 MiB limits and stale/idempotent action checks are enforced. State commits finish before successful acknowledgement. A disconnected source retains its original observation time and is reported offline.
+
+### Widget feeds for trusted networks
+
+To let Scriptable or a widget read selected feeds without a pairing key, create `widget-read-access.json` in the hub's private FleetBridge `data` directory, set its permissions to `0600`, and restart FleetBridge. For example, to share System and Now Playing:
+
+```json
+{"withoutToken":["device-widgets"]}
+```
+
+The eligible feed names are `device-widgets` (System and Now Playing), `widgets` (published Agent lists), `usage` (subscription usage), and `gitea-issues` (published issues). They correspond to `/wokintosh/v1/<name>` on the existing private HTTPS publisher. Each selected feed accepts `GET` and `HEAD` from anyone who can reach that publisher. Use this only with a trusted private proxy such as Tailscale Serve. FleetBridge still applies the existing selections for which data is published.
+
+An absent file, an empty list, or invalid settings require pairing for all reads. Actions and administration always require their existing credentials. Commandore can continue using its current pairing. This file lives on the hub and is excluded from setup exports.
 
 ## Now Playing on Mac and Linux
 

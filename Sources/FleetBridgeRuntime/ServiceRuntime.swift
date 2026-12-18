@@ -10,6 +10,7 @@ import FleetBridgeMacTransport
     private let instanceLock:ServiceInstanceLock
     private let store:FileServiceStateStore
     private let credentials:any ServiceCredentials
+    private let tokenFreeWidgetFeeds: Set<MobileWidgetFeed>
     private let requestedMobilePort:UInt16
     private let adminToken:String
     private let polling:ServicePolling
@@ -28,9 +29,21 @@ import FleetBridgeMacTransport
     private var connectionProblem:String?
     private var recoveryTask:Task<Void,Never>?
     private let recoveryInterval:TimeInterval
+
+    private struct WidgetReadAccess: Decodable {
+        let withoutToken: Set<MobileWidgetFeed>
+    }
+
     public init(directory:URL,collector:URL,mobilePort:UInt16=8787,pollInterval:TimeInterval=8,credentials:any ServiceCredentials=KeychainServiceCredentials())throws {
         self.directory=directory.standardizedFileURL
         instanceLock=try ServiceInstanceLock(directory:self.directory)
+        let accessFile = self.directory.appendingPathComponent("widget-read-access.json")
+        if let data = try? ServicePrivateFiles.read(accessFile, maximumBytes: 4096),
+           let access = try? JSONDecoder().decode(WidgetReadAccess.self, from: data) {
+            tokenFreeWidgetFeeds = access.withoutToken
+        } else {
+            tokenFreeWidgetFeeds = []
+        }
         store=FileServiceStateStore(directory:self.directory)
         var state=try store.load() ?? FleetBridgeState()
         for key in state.feeds.keys {if state.feeds[key]?.error==nil {state.feeds[key]?.error="Waiting for collector refresh"}}
@@ -192,6 +205,7 @@ import FleetBridgeMacTransport
         }
         mobileServer=nil;mobilePort=nil;runningMobileToken=nil
         let router=ServiceRouter(engine:engine,interface:.mobile,token:token)
+        router.tokenFreeWidgetFeeds = tokenFreeWidgetFeeds
         router.usageFeed = { [weak usage] in
             guard let usage else { throw FleetBridgeError.unavailable }
             return try usage.encodedFeed()
