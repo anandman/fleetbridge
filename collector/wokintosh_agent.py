@@ -29,10 +29,11 @@ import tempfile
 import time
 import uuid
 from datetime import datetime, timezone, timedelta
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from urllib.parse import urlsplit, parse_qsl, quote, unquote
 
-COLLECTOR_VERSION = '2.1.20'
+COLLECTOR_VERSION = '2.1.21'
 MAX_COLLECTOR_BYTES = 1024 * 1024
 
 MAX_LOG_BYTES = 2 * 1024 * 1024
@@ -1383,7 +1384,56 @@ def rex_pi_channel_sample(directory, session_id, block_id, foreground, process, 
     return before[:3], before[3] and after[3], osc7501_records(records, pid, started, now, foreground.get('name'))
 
 
-def rex_osc_observations(home, sessions, hook_bindings, now, known_rollouts=None):
+def rex_pi_observation(directory, pane, now, deadline):
+    session_id, block_id, foreground, process, started, entries = pane
+    pid = foreground['pid']
+    if directory is None:
+        selected = rex_pi_binding(block_id, foreground, started, now, deadline)
+        if not selected:
+            return None
+        identity, binding, project = selected
+        quiet = False
+        match = 'piProgramResume'
+        bound_at = max(started, binding)
+    else:
+        sample = rex_pi_channel_sample(directory, session_id, block_id, foreground, process, started, now, deadline)
+        if not sample:
+            return None
+        selected, quiet, entries = sample
+        identity, boot, generation = selected
+        project = ''
+        match = 'piChannel'
+        # Pi may report idle just before creating the receiver. An actionable
+        # status before that generation is ambiguous and must be discarded.
+        binding = datetime.fromtimestamp(generation[2] / 1e9, timezone.utc)
+        bound_at = max(started, binding - timedelta(milliseconds=50))
+    if claude_process_identity(pid, 0.1) != process:
+        return None
+    session = base_session(identity, 'pi', project, min(bound_at, now),
+                           title=None if project else f'Pi session · {identity[:6]}')
+    if quiet:
+        session.update(state='idle', activity='Waiting for a task', _statusSource='piChannel')
+    root = entries.get(('pi', ''))
+    if root and (root[1] < bound_at or (root[0] != 'idle' and (
+            root[1] < binding if directory is not None else root[1].replace(microsecond=0) <= binding))):
+        root = None
+    child_bound_at = binding if directory is not None else bound_at
+    children = {name: value for (app, name), value in entries.items()
+                if app == 'pi' and name and value[1] >= child_bound_at}
+    scope = ['pi', session_id, block_id, pid, *process]
+    target = {'sessionID': session_id, 'blockID': block_id, 'foregroundPID': pid,
+              'piSelectedAt': stamp(binding), 'piProcess': process}
+    if directory is not None:
+        target['piPane'] = hashlib.sha256(json.dumps([*scope, boot]).encode()).hexdigest()
+        target['piChannel'] = selected
+        scope.extend(selected)
+    else:
+        scope.extend([identity, stamp(binding)])
+    digest = hashlib.sha256(json.dumps(scope).encode()).hexdigest()
+    return ('pi', identity), (digest, root, children, match, False, session, target)
+
+
+def rex_osc_observations(home, sessions, hook_bindings, now, known_rollouts=None, only_pi=False):
     deadline = time.monotonic() + 1.5
     raw = rex_json(['ls', '--json'], deadline) or {}
     groups = raw.get('sessions')
@@ -1395,7 +1445,7 @@ def rex_osc_observations(home, sessions, hook_bindings, now, known_rollouts=None
     seen = set()
     conflicts = set()
     pi_channel = rex_pi_channel_directory()
-    pi_budget = 1.0  # Receiver handshakes must not consume the other harnesses' scan budget.
+    pi_panes = []
     for group in groups:
         session_id = rex_object_id(group.get('session_id'), 'session') if isinstance(group, dict) else None
         if time.monotonic() >= deadline:
@@ -1419,7 +1469,8 @@ def rex_osc_observations(home, sessions, hook_bindings, now, known_rollouts=None
             records = result.get('records')
             if not isinstance(records, list) or len(records) > 256:
                 return {}
-            if not records:
+            if not records or (only_pi and not any(isinstance(item, dict) and
+                    (item.get('effective_app') or item.get('app')) == 'pi' for item in records)):
                 continue
             proc = rex_json(['block', 'call', '-b', block_id, 'process'], deadline)
             if proc is None:
@@ -1433,12 +1484,14 @@ def rex_osc_observations(home, sessions, hook_bindings, now, known_rollouts=None
             if started is None:
                 continue
             entries = osc7501_records(records, pid, started, now, foreground.get('name'))
+            if ('pi', '') in entries:
+                pi_panes.append((session_id, block_id, foreground, process, started, entries))
+            if only_pi:
+                continue
             for provider, name in entries:
-                if name:  # A named worker cannot establish a session binding.
+                if name or provider == 'pi':  # A named worker cannot establish a session binding.
                     continue
                 root = entries[(provider, '')]
-                child_entries = entries
-                quiet_pi = False
                 bound_at = started
                 needs_fresh_status = False
                 if provider == 'claude':
@@ -1455,71 +1508,32 @@ def rex_osc_observations(home, sessions, hook_bindings, now, known_rollouts=None
                         home, pid, process, block_id, deadline, process_graph, hook_bindings, known_rollouts)
                     bound_at = max(started, binding) if binding else started
                     needs_fresh_status = match == 'codexOpenRollout' and binding is None
-                elif provider == 'pi':
-                    if pi_channel is None:
-                        selected = rex_pi_binding(block_id, foreground, started, now, deadline)
-                        if not selected:
-                            continue
-                        identity, binding, project = selected
-                        match = 'piProgramResume'
-                        bound_at = max(started, binding)
-                    else:
-                        before = time.monotonic()
-                        sample = rex_pi_channel_sample(pi_channel, session_id, block_id, foreground, process,
-                                                       started, now, before + pi_budget) if pi_budget > 0 else None
-                        spent = min(pi_budget, time.monotonic() - before)
-                        pi_budget -= spent
-                        deadline += spent
-                        if not sample:
-                            continue
-                        selected, quiet_pi, child_entries = sample
-                        root = child_entries.get(('pi', ''))
-                        identity, _, generation = selected
-                        project = ''
-                        match = 'piChannel'
-                        # Pi can emit the fresh idle transition just before its
-                        # extension creates the new receiver. An earlier
-                        # actionable status has no such corroboration.
-                        selected_at = datetime.fromtimestamp(generation[2] / 1e9, timezone.utc)
-                        bound_at = max(started, selected_at - timedelta(milliseconds=50))
-                        binding = selected_at
                 else:
                     continue
                 key = (provider, identity)
-                session = sessions.get(key) if provider != 'pi' else base_session(
-                    identity, provider, project, min(bound_at, now), title=None if project else f'Pi session · {identity[:6]}')
+                session = sessions.get(key)
                 if (not session or session.get('isHelper') or session.get('parentId') or
-                        claude_process_identity(pid, 0.1) != process):
+                        root[1] < bound_at or claude_process_identity(pid, 0.1) != process):
                     continue
-                # OSC 7577 timestamps have second precision. An actionable
-                # status from the same second could predate an in-place switch.
-                stale = not root or root[1] < bound_at
-                if provider == 'pi' and root and root[0] != 'idle':
-                    stale = stale or (root[1] < binding if match == 'piChannel'
-                                      else root[1].replace(microsecond=0) <= binding)
-                if stale and provider != 'pi':
-                    continue
-                if quiet_pi:
-                    session.update(state='idle', activity='Waiting for a task', _statusSource='piChannel')
                 if key in candidates:
                     conflicts.add(key)
-                scope_identity = [provider, block_id, pid, *process]
-                child_bound_at = binding if match == 'piChannel' else bound_at
-                children = {name: value for (app, name), value in child_entries.items()
-                            if app == provider and name and value[1] >= child_bound_at}
+                scope = hashlib.sha256(json.dumps([provider, block_id, pid, *process]).encode()).hexdigest()
+                children = {name: value for (app, name), value in entries.items()
+                            if app == provider and name and value[1] >= bound_at}
                 target = {'sessionID': session_id, 'blockID': block_id, 'foregroundPID': pid}
-                if provider == 'pi':
-                    target.update(piSelectedAt=stamp(binding), piProcess=process)
-                    if match == 'piChannel':
-                        target['piChannel'] = selected
-                        target['piPane'] = hashlib.sha256(json.dumps([*scope_identity, session_id, selected[1]]).encode()).hexdigest()
-                        scope_identity.extend([session_id, *selected])
-                    else:
-                        scope_identity.append(stamp(binding))
-                scope = hashlib.sha256(json.dumps(scope_identity).encode()).hexdigest()
-                candidates[key] = (scope, None if stale else root, children, match, needs_fresh_status, session, target)
-    return {key: value for key, value in candidates.items()
-            if key not in conflicts and (value[3] != 'piChannel' or pi_budget > 0)}
+                candidates[key] = (scope, root, children, match, needs_fresh_status, session, target)
+    if pi_panes:
+        # Each receiver launches local checks. Run pane checks concurrently
+        # after inventory so one slow pane cannot starve the other harnesses.
+        until = time.monotonic() + 1.1
+        with ThreadPoolExecutor(max_workers=4) as workers:
+            for result in workers.map(lambda pane: rex_pi_observation(pi_channel, pane, now, until), pi_panes):
+                if result:
+                    key, observation = result
+                    if key in candidates:
+                        conflicts.add(key)
+                    candidates[key] = observation
+    return {key: value for key, value in candidates.items() if key not in conflicts}
 
 
 def apply_osc7501(session, root, children, now, previous):
@@ -4170,6 +4184,11 @@ def recent_transcripts(directory, cutoff):
 
 def make_snapshot(home, state_dir, now, host_name=None, diagnostics=False, rex_lookup=None, local_sources=False):
     state_dir.mkdir(parents=True, exist_ok=True)
+    if rex_lookup is not None and rex_lookup[0] == 'pi':
+        if not rex_osc_enabled(state_dir, home):
+            return None
+        match = rex_osc_observations(home, {}, {}, now, only_pi=True).get(rex_lookup)
+        return match[-1] if match else None
     title_index = {}
     for item in records(home / '.codex/session_index.jsonl'):
         if isinstance(item.get('id'), str):
@@ -4328,7 +4347,7 @@ def make_snapshot(home, state_dir, now, host_name=None, diagnostics=False, rex_l
     if rex_lookup is not None:
         # The private on-demand lookup never publishes pane metadata or records
         # observations. Reuse the same complete inventory and provider proof.
-        if (not observe_rex or (rex_lookup[0] != 'pi' and rex_lookup not in sessions) or
+        if (not observe_rex or rex_lookup not in sessions or
                 (rex_lookup[0] == 'claude' and rex_lookup[1] in continued_claude)):
             return None
         match = rex_osc_observations(home, sessions, rex_bindings, now, known_rollouts).get(rex_lookup)
