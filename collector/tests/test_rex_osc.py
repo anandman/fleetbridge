@@ -1,7 +1,10 @@
 import importlib.util
 import json
 import os
+import socket
 import tempfile
+import threading
+import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -58,6 +61,7 @@ class RexTests(unittest.TestCase):
         patch.object(agent, 'claude_process_identity', side_effect=lambda *args: self.proc).start()
         patch.object(agent, 'linux_process_started_at', create=True, return_value=NOW-timedelta(hours=3)).start()
         patch.object(agent.platform, 'system', return_value='Linux').start()
+        patch.object(agent, 'rex_pi_channel_directory', return_value=None).start()
 
     def rex_json(self, command, deadline):
         if not self.available:
@@ -183,6 +187,75 @@ class RexTests(unittest.TestCase):
 
         with patch.object(agent, 'make_snapshot', side_effect=switch):
             self.assertIsNone(agent.verified_rex_pane(*args))
+
+    def test_pi_channel_checks_both_sides_of_status_and_drops_previous_generation(self):
+        second = self.pi_panes()
+        agent.rex_pi_channel_directory.return_value = self.home
+        active = {BLOCK: (OTHER, 11, -1), second: (AGY, 12, -2)}
+        hello = []
+        quiet = False
+
+        def read_channel(directory, session_id, block_id, pid, process, deadline):
+            hello.append(block_id)
+            identity, inode, seconds = active[block_id]
+            return identity, 'fixture-boot', (1, inode, int((NOW.timestamp() + seconds) * 1e9)), quiet
+
+        owner = {'pid': PID, 'name': 'node'}
+        self.pi_records[BLOCK] = [status('idle', app='pi', owner=owner, delta=-1.015)]
+        with patch.object(agent, 'rex_pi_hello', side_effect=read_channel):
+            rows = self.snapshot()
+            self.assertEqual(rows[OTHER]['state'], 'idle')
+            self.assertEqual(hello, [BLOCK, BLOCK, second, second])
+            active[BLOCK] = (CODEX, 13, -0.99)
+            self.assertEqual(self.snapshot(1)[CODEX]['state'], 'unknown')
+            self.assertEqual(self.snapshot(2)[CODEX]['state'], 'unknown')
+            quiet = True
+            self.assertEqual(self.snapshot(2)[CODEX]['state'], 'idle')
+            self.pi_records[BLOCK] = [status('working', app='pi', owner=owner, delta=1)]
+            self.assertEqual(self.snapshot(2)[CODEX]['state'], 'working')
+
+            rex_call = agent.rex_json.side_effect
+
+            def switch_during_status(command, deadline):
+                if command == ['block', 'call', '-b', BLOCK, 'program_status'] and hello and hello[-1] == BLOCK:
+                    active[BLOCK] = (OTHER, 14, 2)
+                return rex_call(command, deadline)
+
+            hello.clear()
+            agent.rex_json.side_effect = switch_during_status
+            self.assertEqual(set(self.snapshot(3)), {AGY})
+
+    @unittest.skipUnless(hasattr(socket, 'SO_PEERCRED'), 'Linux peer credentials required')
+    def test_pi_hello_uses_private_local_process_channel(self):
+        uid, pid = os.getuid(), os.getpid()
+        start, domain = agent.claude_process_identity(pid, 0.1)
+        directory = self.home / 'pi'
+        directory.mkdir(mode=0o700)
+        path = directory / f'p{pid}-{start}.sock'
+        binding = {'session': SID, 'block': BLOCK, 'pid': pid, 'start': start,
+                   'native_session': OTHER, 'channel_pid': pid, 'channel_start': start,
+                   'session_file': 'NEVER EXPORT THIS'}
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
+            server.bind(str(path))
+            path.chmod(0o600)
+            server.listen(1)
+            received = []
+
+            def reply():
+                server.settimeout(2)
+                with server.accept()[0] as client:
+                    received.append(json.loads(client.recv(1024)))
+                    client.sendall(json.dumps({'binding': binding}).encode() + b'\n')
+
+            thread = threading.Thread(target=reply)
+            thread.start()
+            hello = agent.rex_pi_hello(directory, SID, BLOCK, pid, (start, domain), time.monotonic() + 1)
+            thread.join(3)
+            self.assertEqual(received, [{'version': 1, 'op': 'hello'}])
+            self.assertEqual(hello[0], OTHER)
+            self.assertEqual(hello[2][1], path.stat().st_ino)
+            path.chmod(0o644)
+            self.assertIsNone(agent.rex_pi_hello(directory, SID, BLOCK, pid, (start, domain), time.monotonic() + 1))
 
     def test_mobile_tab_requires_the_published_host_and_one_pane(self):
         self.hook('claude', CLAUDE)

@@ -18,6 +18,7 @@ import shlex
 import shutil
 import socket
 import stat
+import struct
 try:
     import sqlite3
 except ImportError:
@@ -1284,6 +1285,101 @@ def rex_pi_binding(block_id, foreground, started, now, deadline):
     return identity.lower(), reported, project
 
 
+def rex_pi_channel_directory():
+    if platform.system() != 'Linux' or not hasattr(socket, 'SO_PEERCRED'):
+        return None
+    directory = Path('/run/user') / str(os.getuid()) / 'rex-peer-pi'
+    try:
+        directory.lstat()
+    except FileNotFoundError:
+        return None
+    except OSError:
+        pass  # An inaccessible receiver must fail verification, not fall back.
+    return directory
+
+
+def rex_pi_hello(directory, session_id, block_id, pid, process, deadline):
+    start, _ = process
+    if not re.fullmatch(r'[0-9]{1,24}', start):
+        return None
+    uid = os.getuid()
+    path = directory / f'p{pid}-{start}.sock'
+    deadline = min(deadline, time.monotonic() + 0.4)
+
+    def remaining():
+        timeout = deadline - time.monotonic()
+        if timeout <= 0:
+            raise TimeoutError
+        return timeout
+
+    def socket_generation():
+        info = path.lstat()
+        if not stat.S_ISSOCK(info.st_mode) or info.st_uid != uid or stat.S_IMODE(info.st_mode) != 0o600:
+            raise OSError
+        return info.st_dev, info.st_ino, info.st_ctime_ns
+
+    try:
+        info = directory.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != uid or stat.S_IMODE(info.st_mode) != 0o700:
+            return None
+        boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+        if not canonical_thread_id(boot):
+            return None
+        generation = socket_generation()
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as channel:
+            channel.settimeout(remaining())
+            channel.connect(str(path))
+            peer_pid, peer_uid, _ = struct.unpack('3i', channel.getsockopt(socket.SOL_SOCKET,
+                                                                         socket.SO_PEERCRED, struct.calcsize('3i')))
+            if (peer_pid, peer_uid) != (pid, uid) or socket_generation() != generation:
+                return None
+            channel.settimeout(remaining())
+            channel.sendall(b'{"version":1,"op":"hello"}\n')
+            reply = bytearray()
+            while len(reply) < 65536:
+                channel.settimeout(remaining())
+                data = channel.recv(min(4096, 65536 - len(reply)))
+                if not data:
+                    return None
+                reply.extend(data)
+                if b'\n' in data:
+                    break
+        line, delimiter, trailing = reply.partition(b'\n')
+        if not delimiter or trailing or socket_generation() != generation:
+            return None
+        body = json.loads(line.decode('utf-8'))
+        binding = body.get('binding') if isinstance(body, dict) else None
+        if not isinstance(binding, dict):
+            return None
+        identity = canonical_thread_id(binding.get('native_session'))
+        if (not identity or identity != identity.lower() or binding.get('session') != session_id or
+                binding.get('block') != block_id or type(binding.get('pid')) is not int or
+                binding['pid'] != pid or binding.get('start') != start or
+                type(binding.get('channel_pid')) is not int or binding['channel_pid'] != pid or
+                binding.get('channel_start') != start):
+            return None
+        quiet = body.get('working') is False and body.get('blocked') is False
+        return identity, boot, generation, quiet
+    except (OSError, ValueError, RecursionError):
+        return None
+
+
+def rex_pi_channel_sample(directory, session_id, block_id, foreground, process, started, now, deadline):
+    pid = foreground['pid']
+    before = rex_pi_hello(directory, session_id, block_id, pid, process, deadline)
+    if not before:
+        return None
+    sample = rex_json(['block', 'call', '-b', block_id, 'program_status'], deadline) or {}
+    current = rex_json(['block', 'call', '-b', block_id, 'process'], deadline) or {}
+    after = rex_pi_hello(directory, session_id, block_id, pid, process, deadline)
+    if current.get('foreground') != foreground or not after or after[:3] != before[:3]:
+        return None
+    records = sample.get('records')
+    if not isinstance(records, list) or len(records) > 256:
+        return None
+    return before[:3], before[3] and after[3], osc7501_records(records, pid, started, now, foreground.get('name'))
+
+
 def rex_osc_observations(home, sessions, hook_bindings, now, known_rollouts=None):
     deadline = time.monotonic() + 1.5
     raw = rex_json(['ls', '--json'], deadline) or {}
@@ -1295,6 +1391,8 @@ def rex_osc_observations(home, sessions, hook_bindings, now, known_rollouts=None
     candidates = {}
     seen = set()
     conflicts = set()
+    pi_channel = rex_pi_channel_directory()
+    pi_budget = 1.0  # Receiver handshakes must not consume the other harnesses' scan budget.
     for group in groups:
         session_id = rex_object_id(group.get('session_id'), 'session') if isinstance(group, dict) else None
         if time.monotonic() >= deadline:
@@ -1336,6 +1434,8 @@ def rex_osc_observations(home, sessions, hook_bindings, now, known_rollouts=None
                 if name:  # A named worker cannot establish a session binding.
                     continue
                 root = entries[(provider, '')]
+                child_entries = entries
+                quiet_pi = False
                 bound_at = started
                 needs_fresh_status = False
                 if provider == 'claude':
@@ -1353,37 +1453,70 @@ def rex_osc_observations(home, sessions, hook_bindings, now, known_rollouts=None
                     bound_at = max(started, binding) if binding else started
                     needs_fresh_status = match == 'codexOpenRollout' and binding is None
                 elif provider == 'pi':
-                    selected = rex_pi_binding(block_id, foreground, started, now, deadline)
-                    if not selected:
-                        continue
-                    identity, binding, project = selected
-                    match = 'piProgramResume'
-                    bound_at = max(started, binding)
+                    if pi_channel is None:
+                        selected = rex_pi_binding(block_id, foreground, started, now, deadline)
+                        if not selected:
+                            continue
+                        identity, binding, project = selected
+                        match = 'piProgramResume'
+                        bound_at = max(started, binding)
+                    else:
+                        before = time.monotonic()
+                        sample = rex_pi_channel_sample(pi_channel, session_id, block_id, foreground, process,
+                                                       started, now, before + pi_budget) if pi_budget > 0 else None
+                        spent = min(pi_budget, time.monotonic() - before)
+                        pi_budget -= spent
+                        deadline += spent
+                        if not sample:
+                            continue
+                        selected, quiet_pi, child_entries = sample
+                        root = child_entries.get(('pi', ''))
+                        identity, _, generation = selected
+                        project = ''
+                        match = 'piChannel'
+                        # Pi can emit the fresh idle transition just before its
+                        # extension creates the new receiver. An earlier
+                        # actionable status has no such corroboration.
+                        selected_at = datetime.fromtimestamp(generation[2] / 1e9, timezone.utc)
+                        bound_at = max(started, selected_at - timedelta(milliseconds=50))
+                        binding = selected_at
                 else:
                     continue
                 key = (provider, identity)
-                session = sessions.get(key) if provider != 'pi' else base_session(identity, provider, project, bound_at)
+                session = sessions.get(key) if provider != 'pi' else base_session(
+                    identity, provider, project, min(bound_at, now), title=None if project else f'Pi session · {identity[:6]}')
                 if (not session or session.get('isHelper') or session.get('parentId') or
                         claude_process_identity(pid, 0.1) != process):
                     continue
                 # OSC 7577 timestamps have second precision. An actionable
                 # status from the same second could predate an in-place switch.
-                stale = root[1] < bound_at or (provider == 'pi' and root[0] != 'idle' and
-                                                root[1].replace(microsecond=0) <= binding)
+                stale = not root or root[1] < bound_at
+                if provider == 'pi' and root and root[0] != 'idle':
+                    stale = stale or (root[1] < binding if match == 'piChannel'
+                                      else root[1].replace(microsecond=0) <= binding)
                 if stale and provider != 'pi':
                     continue
+                if quiet_pi:
+                    session.update(state='idle', activity='Waiting for a task', _statusSource='piChannel')
                 if key in candidates:
                     conflicts.add(key)
                 scope_identity = [provider, block_id, pid, *process]
-                children = {name: value for (app, name), value in entries.items()
-                            if app == provider and name and value[1] >= bound_at}
+                child_bound_at = binding if match == 'piChannel' else bound_at
+                children = {name: value for (app, name), value in child_entries.items()
+                            if app == provider and name and value[1] >= child_bound_at}
                 target = {'sessionID': session_id, 'blockID': block_id, 'foregroundPID': pid}
                 if provider == 'pi':
-                    scope_identity.append(stamp(binding))
                     target.update(piSelectedAt=stamp(binding), piProcess=process)
+                    if match == 'piChannel':
+                        target['piChannel'] = selected
+                        target['piPane'] = hashlib.sha256(json.dumps([*scope_identity, session_id, selected[1]]).encode()).hexdigest()
+                        scope_identity.extend([session_id, *selected])
+                    else:
+                        scope_identity.append(stamp(binding))
                 scope = hashlib.sha256(json.dumps(scope_identity).encode()).hexdigest()
                 candidates[key] = (scope, None if stale else root, children, match, needs_fresh_status, session, target)
-    return {key: value for key, value in candidates.items() if key not in conflicts}
+    return {key: value for key, value in candidates.items()
+            if key not in conflicts and (value[3] != 'piChannel' or pi_budget > 0)}
 
 
 def apply_osc7501(session, root, children, now, previous):
@@ -1505,9 +1638,15 @@ def reconcile_rex_osc(home, state_dir, sessions, bindings, now, known_rollouts):
                     last_seen = parse_time(entry.get('seenAt'), None)
                     if last_seen and now - last_seen <= timedelta(hours=6):
                         recent[scope] = entry
-            for key, (scope, root, children, match, needs_fresh_status, session, _) in observations.items():
+            for key, (scope, root, children, match, needs_fresh_status, session, target) in observations.items():
                 identity = hashlib.sha256(key[1].encode()).hexdigest()
                 old = recent.get(scope, {})
+                pi_pane = target.get('piPane')
+                if pi_pane and root and any(
+                        other_scope != scope and entry.get('piPane') == pi_pane and
+                        parse_time(entry.get('rootAt'), datetime.min.replace(tzinfo=timezone.utc)) >= root[1]
+                        for other_scope, entry in recent.items()):
+                    root = None
                 if parse_time(old.get('seenAt'), now) > now:
                     continue
                 changed = old.get('session') not in (None, identity)
@@ -1535,6 +1674,8 @@ def reconcile_rex_osc(home, state_dir, sessions, bindings, now, known_rollouts):
                 updated[key] = candidate
                 recent[scope] = dict(lifecycle, session=identity, seenAt=stamp(now),
                                      boundAfter=stamp(after) if after else None)
+                if pi_pane:
+                    recent[scope]['piPane'] = pi_pane
             latest = dict(sorted(recent.items(), key=lambda pair: pair[1]['seenAt'], reverse=True)[:64])
             provider_atomic_json(fd, name, latest)
             sessions.update(updated)
@@ -1596,10 +1737,17 @@ def verified_rex_pane(home, state_dir, now, provider, identity, expected_host, *
         current = claude_process_identity(target['foregroundPID'], 0.1)
         if current != target['piProcess']:
             return None
-        started = rex_process_started_at(current)
-        selected = rex_pi_binding(target['blockID'], foreground, started, now, deadline) if started else None
-        if not selected or (selected[0], stamp(selected[1])) != (identity, target['piSelectedAt']):
-            return None
+        pi_channel = rex_pi_channel_directory()
+        if pi_channel is not None:
+            selected = rex_pi_hello(pi_channel, target['sessionID'], target['blockID'],
+                                    target['foregroundPID'], current, deadline)
+            if not selected or selected[:3] != target.get('piChannel') or selected[0] != identity:
+                return None
+        else:
+            started = rex_process_started_at(current)
+            selected = rex_pi_binding(target['blockID'], foreground, started, now, deadline) if started else None
+            if target.get('piChannel') or not selected or (selected[0], stamp(selected[1])) != (identity, target['piSelectedAt']):
+                return None
     return window, target['blockID']
 
 
