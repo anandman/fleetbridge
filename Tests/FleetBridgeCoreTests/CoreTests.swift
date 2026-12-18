@@ -8,6 +8,14 @@ final class CoreTests: XCTestCase {
     func testSameSessionOnDifferentHostsHasDistinctIdentity() {
         XCTAssertNotEqual(row("same").id, row("same", host: "b").id)
     }
+    func testPiHasAVerifiedRexLookupWithoutANativeAppRoute() {
+        let session = "00000000-0000-4000-8000-000000000001"
+        let host = "00000000-0000-4000-8000-000000000002"
+        XCTAssertEqual(AgentProvider.title(for: "pi"), "Pi")
+        XCTAssertEqual(RemoteCommand.rexTabLookup(provider: "pi", sessionID: session, hostID: host),
+                       ["rex-target", "--provider", "pi", "--session-id", session, "--tab-on-host", host])
+        XCTAssertNil(RemoteCommand.rexTabLookup(provider: "pi", sessionID: "../session", hostID: host))
+    }
     func testAttentionFirstAndOverflowAreAccurate() {
         let rows = [row("busy"), row("waiting", state: .needsAttention), row("finished", state: .finished)]
         let page = AgentPresentation.make(rows: rows, capacity: 1, showFinished: true)

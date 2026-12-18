@@ -895,7 +895,8 @@ def live_claude_bridge_links(home, session_ids):
 
 # Rex is one transport for OSC 7501. Keep pane IDs and process identities
 # private, and combine only structured status with existing provider sessions.
-REX_APPS = {'claude-code': 'claude', 'codex': 'codex', 'antigravity': 'antigravity', 'opencode': 'opencode'}
+REX_APPS = {'claude-code': 'claude', 'codex': 'codex', 'antigravity': 'antigravity',
+            'opencode': 'opencode', 'pi': 'pi'}
 OSC_STATUS = {
     'idle': ('idle', 'Waiting for a task', 'ended'),
     'working': ('working', 'Working', 'running'),
@@ -1209,7 +1210,14 @@ def rex_antigravity_sessions(home, pid):
     return identities
 
 
-def osc7501_records(records, pid, started, now):
+def rex_record_time(value):
+    if (not isinstance(value, str) or len(value) > 50 or
+            re.fullmatch(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})', value) is None):
+        return None
+    return parse_time(value, None)
+
+
+def osc7501_records(records, pid, started, now, process_name=None):
     """Normalize observed records without retaining titles, messages or owner metadata."""
     selected = {}
     conflicts = set()
@@ -1228,20 +1236,52 @@ def osc7501_records(records, pid, started, now):
             continue
         if identity and not re.fullmatch(r'[A-Za-z0-9_.+-]{1,32}(?:/[A-Za-z0-9_.+-]{1,32}){0,7}', identity):
             continue
-        timestamp = entry.get('updated_at')
-        if (not isinstance(timestamp, str) or len(timestamp) > 50 or
-                re.fullmatch(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})', timestamp) is None):
-            continue
-        observed = parse_time(timestamp, None)
+        observed = rex_record_time(entry.get('updated_at'))
         if observed is None or not started <= observed <= now:
             continue
         provider = REX_APPS[app]
+        if provider == 'pi' and (not process_name or owner.get('name') != process_name):
+            continue
         key = (provider, identity)
         if key in selected:
             conflicts.add(key)
         kind = entry.get('kind')
         selected[key] = (state, observed, kind if kind in ('permission', 'question', 'auth') else None)
     return {key: value for key, value in selected.items() if key not in conflicts}
+
+
+def rex_pi_binding(block_id, foreground, started, now, deadline):
+    """Read Pi's selected-session report. Resume commands are data only."""
+    pid = rex_pid(foreground.get('pid'))
+    name, argv0 = foreground.get('name'), foreground.get('argv0')
+    if not pid or not isinstance(name, str) or not name or not isinstance(argv0, str) or Path(argv0).name != 'pi':
+        return None
+    result = rex_json(['block', 'call', '-b', block_id, 'program_resume_records'], deadline) or {}
+    records = result.get('records')
+    if not isinstance(records, list) or len(records) > 256:
+        return None
+    owned = [entry for entry in records if isinstance(entry, dict) and
+             entry.get('owner') == {'pid': pid, 'name': name}]
+    if len(owned) != 1:
+        return None
+    entry = owned[0]
+    reported = rex_record_time(entry.get('reported_at'))
+    if reported is None or not started.replace(microsecond=0) <= reported <= now:
+        return None
+    command = entry.get('command')
+    if (entry.get('program') != 'pi' or not isinstance(command, list) or not 3 <= len(command) <= 256 or
+            not all(isinstance(arg, str) for arg in command) or Path(command[0]).name != 'pi' or
+            command.count('--session') != 1):
+        return None
+    position = command.index('--session') + 1
+    if position == len(command):
+        return None
+    identity = canonical_thread_id(command[position])
+    if not identity:
+        return None
+    cwd = entry.get('cwd')
+    project = Path(cwd).name if isinstance(cwd, str) and Path(cwd).is_absolute() else ''
+    return identity.lower(), reported, project
 
 
 def rex_osc_observations(home, sessions, hook_bindings, now, known_rollouts=None):
@@ -1291,7 +1331,7 @@ def rex_osc_observations(home, sessions, hook_bindings, now, known_rollouts=None
             started = rex_process_started_at(process) if process else None
             if started is None:
                 continue
-            entries = osc7501_records(records, pid, started, now)
+            entries = osc7501_records(records, pid, started, now, foreground.get('name'))
             for provider, name in entries:
                 if name:  # A named worker cannot establish a session binding.
                     continue
@@ -1312,20 +1352,37 @@ def rex_osc_observations(home, sessions, hook_bindings, now, known_rollouts=None
                         home, pid, process, block_id, deadline, process_graph, hook_bindings, known_rollouts)
                     bound_at = max(started, binding) if binding else started
                     needs_fresh_status = match == 'codexOpenRollout' and binding is None
+                elif provider == 'pi':
+                    selected = rex_pi_binding(block_id, foreground, started, now, deadline)
+                    if not selected:
+                        continue
+                    identity, binding, project = selected
+                    match = 'piProgramResume'
+                    bound_at = max(started, binding)
                 else:
                     continue
                 key = (provider, identity)
-                session = sessions.get(key)
+                session = sessions.get(key) if provider != 'pi' else base_session(identity, provider, project, bound_at)
                 if (not session or session.get('isHelper') or session.get('parentId') or
-                        root[1] < bound_at or claude_process_identity(pid, 0.1) != process):
+                        claude_process_identity(pid, 0.1) != process):
+                    continue
+                # OSC 7577 timestamps have second precision. An actionable
+                # status from the same second could predate an in-place switch.
+                stale = root[1] < bound_at or (provider == 'pi' and root[0] != 'idle' and
+                                                root[1].replace(microsecond=0) <= binding)
+                if stale and provider != 'pi':
                     continue
                 if key in candidates:
                     conflicts.add(key)
-                scope = hashlib.sha256(json.dumps([provider, block_id, pid, *process]).encode()).hexdigest()
+                scope_identity = [provider, block_id, pid, *process]
                 children = {name: value for (app, name), value in entries.items()
                             if app == provider and name and value[1] >= bound_at}
                 target = {'sessionID': session_id, 'blockID': block_id, 'foregroundPID': pid}
-                candidates[key] = (scope, root, children, match, needs_fresh_status, target)
+                if provider == 'pi':
+                    scope_identity.append(stamp(binding))
+                    target.update(piSelectedAt=stamp(binding), piProcess=process)
+                scope = hashlib.sha256(json.dumps(scope_identity).encode()).hexdigest()
+                candidates[key] = (scope, None if stale else root, children, match, needs_fresh_status, session, target)
     return {key: value for key, value in candidates.items() if key not in conflicts}
 
 
@@ -1448,24 +1505,27 @@ def reconcile_rex_osc(home, state_dir, sessions, bindings, now, known_rollouts):
                     last_seen = parse_time(entry.get('seenAt'), None)
                     if last_seen and now - last_seen <= timedelta(hours=6):
                         recent[scope] = entry
-            for key, (scope, root, children, match, needs_fresh_status, _) in observations.items():
+            for key, (scope, root, children, match, needs_fresh_status, session, _) in observations.items():
                 identity = hashlib.sha256(key[1].encode()).hexdigest()
                 old = recent.get(scope, {})
                 if parse_time(old.get('seenAt'), now) > now:
                     continue
                 changed = old.get('session') not in (None, identity)
                 cold = needs_fresh_status and old.get('session') is None
-                after = now if changed or cold else parse_time(old.get('boundAfter'), None)
-                candidate = dict(sessions[key])
-                evidence = {'rexMatch': match, 'rexState': root[0], 'rexUpdatedAt': stamp(root[1])}
-                if changed or cold or (after and root[1] < after):
+                wait_for_switch = changed and key[0] != 'pi'
+                after = now if wait_for_switch or cold else parse_time(old.get('boundAfter'), None)
+                candidate = dict(session)
+                evidence = {'rexMatch': match}
+                if root:
+                    evidence.update(rexState=root[0], rexUpdatedAt=stamp(root[1]))
+                if not root or wait_for_switch or cold or (after and root[1] < after):
                     lifecycle = {}
                     evidence['rexUseReason'] = 'awaitingFreshStatus'
                 else:
                     if after:
                         children = {name: child for name, child in children.items() if child[1] >= after}
-                    lifecycle = apply_osc7501(candidate, root, children, now, old)
-                    if candidate.get('_osc7501Foreground') or (candidate['state'] != sessions[key]['state'] and children):
+                    lifecycle = apply_osc7501(candidate, root, children, now, {} if changed else old)
+                    if candidate.get('_osc7501Foreground') or (candidate['state'] != session['state'] and children):
                         candidate['_statusSource'] = 'osc7501ViaRex'
                     elif root[0] == 'idle' and candidate['state'] == 'finished':
                         evidence['rexUseReason'] = 'keptCompletion'
@@ -1532,6 +1592,14 @@ def verified_rex_pane(home, state_dir, now, provider, identity, expected_host, *
     if (not isinstance(foreground, dict) or foreground.get('pid') != target['foregroundPID'] or
             foreground.get('user_id') != os.getuid() or not matches_host()):
         return None
+    if provider == 'pi':
+        current = claude_process_identity(target['foregroundPID'], 0.1)
+        if current != target['piProcess']:
+            return None
+        started = rex_process_started_at(current)
+        selected = rex_pi_binding(target['blockID'], foreground, started, now, deadline) if started else None
+        if not selected or (selected[0], stamp(selected[1])) != (identity, target['piSelectedAt']):
+            return None
     return window, target['blockID']
 
 
@@ -4109,7 +4177,8 @@ def make_snapshot(home, state_dir, now, host_name=None, diagnostics=False, rex_l
     if rex_lookup is not None:
         # The private on-demand lookup never publishes pane metadata or records
         # observations. Reuse the same complete inventory and provider proof.
-        if not observe_rex or rex_lookup not in sessions or (rex_lookup[0] == 'claude' and rex_lookup[1] in continued_claude):
+        if (not observe_rex or (rex_lookup[0] != 'pi' and rex_lookup not in sessions) or
+                (rex_lookup[0] == 'claude' and rex_lookup[1] in continued_claude)):
             return None
         match = rex_osc_observations(home, sessions, rex_bindings, now, known_rollouts).get(rex_lookup)
         return match[-1] if match else None

@@ -107,6 +107,83 @@ class RexTests(unittest.TestCase):
         self.foreground = PID + 1
         self.assertIsNone(agent.make_snapshot(self.home, self.state, NOW, rex_lookup=('claude', CLAUDE)))
 
+    def pi_panes(self):
+        self.start_fixture()
+        second = 'block:12345678-1234-4234-8234-123456789008'
+        self.pi_selected = {BLOCK: (OTHER, -10), second: (AGY, -10)}
+        self.pi_records = {BLOCK: [status('idle', app='pi', owner={'pid': PID, 'name': 'node'})],
+                           second: [status('working', app='pi', owner={'pid': PID + 1, 'name': 'node'})]}
+        self.other_pane = {'block_id': second, 'window_id': self.window,
+                           'creator_name': 'com.superlogical.terminal'}
+        self.pi_foreground = {'pid': PID, 'user_id': os.getuid(), 'argv0': 'pi', 'name': 'node'}
+
+        def call(command, deadline):
+            if command[:3] != ['block', 'call', '-b'] or command[3] not in self.pi_selected:
+                return self.rex_json(command, deadline)
+            block, method = command[3:]
+            pid = PID if block == BLOCK else PID + 1
+            if method == 'process':
+                return {'foreground': dict(self.pi_foreground, pid=pid)}
+            if method == 'program_status':
+                return {'records': self.pi_records[block]}
+            if method == 'program_resume_records':
+                identity, delta = self.pi_selected[block]
+                return {'records': [{'program': 'pi', 'owner': {'pid': pid, 'name': 'node'},
+                                     'reported_at': at(delta), 'cwd': '/fixture/same-project',
+                                     'command': ['pi', '--session', identity, '-e', 'NEVER EXPORT THIS']}]}
+            self.fail(f'unexpected Pi Rex call: {command}')
+
+        agent.rex_json.side_effect = call
+        return second
+
+    def test_pi_uses_live_selected_session_for_distinct_panes_and_status(self):
+        second = self.pi_panes()
+        self.assertEqual({key: row['state'] for key, row in self.snapshot().items()},
+                         {OTHER: 'idle', AGY: 'working'})
+        self.assertEqual(agent.make_snapshot(self.home, self.state, NOW, rex_lookup=('pi', AGY))['blockID'],
+                         second)
+
+        owner = {'pid': PID, 'name': 'node'}
+        self.pi_records[BLOCK] = [status('blocked', app='pi', owner=owner, kind='permission', delta=1)]
+        waiting = self.snapshot(2)[OTHER]
+        self.assertEqual((waiting['state'], waiting['activity']), ('needsAttention', 'Needs permission'))
+        self.pi_records[BLOCK] = [status('done', app='pi', owner=owner, delta=3)]
+        self.assertEqual(self.snapshot(4)[OTHER]['state'], 'finished')
+
+        # A resumed session in the same process must not inherit its prior completion.
+        self.pi_selected[BLOCK] = (CODEX, 3)
+        self.pi_records[BLOCK] = [status('done', app='pi', owner=owner, delta=3.1)]
+        rows = self.snapshot(5)
+        self.assertNotIn(OTHER, rows)
+        self.assertEqual(rows[CODEX]['state'], 'unknown')
+        self.pi_records[BLOCK] = [status('idle', app='pi', owner=owner, delta=5)]
+        self.assertEqual(self.snapshot(6)[CODEX]['state'], 'idle')
+
+        self.pi_selected[BLOCK] = (AGY, 5)
+        self.assertNotIn(AGY, self.snapshot(7))
+
+    def test_pi_rejects_old_bindings_and_rechecks_selection_before_opening(self):
+        self.pi_panes()
+        self.pi_selected[BLOCK] = (OTHER, -4 * 3600)
+        self.assertNotIn(OTHER, self.snapshot())
+        self.pi_selected[BLOCK] = (OTHER, -10)
+        self.pi_records[BLOCK][0]['owner']['name'] = 'stale-process'
+        self.assertNotIn(OTHER, self.snapshot())
+        self.pi_records[BLOCK][0]['owner']['name'] = 'node'
+        host = '12345678-1234-4234-8234-123456789010'
+        (self.state / 'host-id').write_text(host)
+        args = (self.home, self.state, NOW, 'pi', OTHER, host)
+        self.assertEqual(agent.verified_rex_pane(*args), (self.window, BLOCK))
+        snapshot = agent.make_snapshot
+
+        def switch(*args, **kwargs):
+            result = snapshot(*args, **kwargs)
+            self.pi_selected[BLOCK] = (CODEX, -1)
+            return result
+
+        with patch.object(agent, 'make_snapshot', side_effect=switch):
+            self.assertIsNone(agent.verified_rex_pane(*args))
+
     def test_mobile_tab_requires_the_published_host_and_one_pane(self):
         self.hook('claude', CLAUDE)
         self.claude_registry(CLAUDE)
