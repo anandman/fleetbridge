@@ -241,19 +241,28 @@ class RexTests(unittest.TestCase):
             server.listen(1)
             received = []
 
-            def reply():
+            def reply(body):
                 server.settimeout(2)
                 with server.accept()[0] as client:
                     received.append(json.loads(client.recv(1024)))
-                    client.sendall(json.dumps({'binding': binding}).encode() + b'\n')
+                    client.sendall(json.dumps(body).encode() + b'\n')
 
-            thread = threading.Thread(target=reply)
-            thread.start()
-            hello = agent.rex_pi_hello(directory, SID, BLOCK, pid, (start, domain), time.monotonic() + 1)
-            thread.join(3)
-            self.assertEqual(received, [{'version': 1, 'op': 'hello'}])
+            def hello_for(body):
+                thread = threading.Thread(target=reply, args=(body,))
+                thread.start()
+                result = agent.rex_pi_hello(directory, SID, BLOCK, pid, (start, domain), time.monotonic() + 1)
+                thread.join(3)
+                self.assertEqual(received[-1], {'version': 1, 'op': 'hello'})
+                return result
+
+            success = {'binding': binding, 'working': False, 'blocked': False, 'sender_kinds': ['agent', 'account']}
+            hello = hello_for(success)
             self.assertEqual(hello[0], OTHER)
             self.assertEqual(hello[2][1], path.stat().st_ino)
+            self.assertTrue(hello[3])
+            self.assertIsNone(hello_for(dict(success, working=0)))
+            self.assertIsNone(hello_for(dict(success, blocked=None)))
+            self.assertIsNone(hello_for(dict(success, status='refused', error='Pi not ready')))
             path.chmod(0o644)
             self.assertIsNone(agent.rex_pi_hello(directory, SID, BLOCK, pid, (start, domain), time.monotonic() + 1))
 

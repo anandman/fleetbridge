@@ -1348,7 +1348,10 @@ def rex_pi_hello(directory, session_id, block_id, pid, process, deadline):
         if not delimiter or trailing or socket_generation() != generation:
             return None
         body = json.loads(line.decode('utf-8'))
-        binding = body.get('binding') if isinstance(body, dict) else None
+        if (not isinstance(body, dict) or 'error' in body or 'status' in body or
+                type(body.get('working')) is not bool or type(body.get('blocked')) is not bool):
+            return None
+        binding = body.get('binding')
         if not isinstance(binding, dict):
             return None
         identity = canonical_thread_id(binding.get('native_session'))
