@@ -2,6 +2,10 @@
 
 FleetBridge collects machine and coding-agent status and provides one shared agent-state authority for [Wokintosh](https://github.com/anandman/wokintosh) and [Commandore](https://github.com/anandman/commandore). The macOS background service keeps running when either client closes. No dashboard widget is required.
 
+## Agent integrations
+
+Use the [FleetBridge skill](skills/fleetbridge/SKILL.md) for agents, widgets, and automations. It covers the published feeds, playback and Agent controls, source setup, and diagnostics. Import the entire [skill folder](skills/fleetbridge) to keep its references together.
+
 ## What runs where
 
 - **Service:** macOS 14+, Swift tools 6, Swift 5 language mode. One per-user LaunchAgent owns SSH connections, snapshots, review/manual-Blocked/background-role bookkeeping, independent Agent lists and private mobile publishing.
