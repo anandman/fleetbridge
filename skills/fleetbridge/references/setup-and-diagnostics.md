@@ -28,7 +28,13 @@ The repository [README](https://github.com/anandman/fleetbridge/blob/main/README
 
 On Sonos-enabled deployments, the hub's private data directory holds an owner-only `sonos.json` file with one to four private IPv4 speaker `seeds`. A compatible FleetBridge Sources app needs macOS **Local Network** access on the hub. On builds with Sonos playback, `"allowControls":true` enables commands for the published groups. A build with the dedicated private playback listener can use a separate opt-in `tailnet-music-access.json` with `{"port":8788,"allowSonos":true}` to bind it to loopback. Forward only the exact music-actions path from the configured private HTTPS proxy. Check the installed build before provisioning this route.
 
-The owner-only `widget-read-access.json` lists read feeds with `withoutToken`, such as `{"withoutToken":["device-widgets"]}`. Configure this on the hub for an authorized private audience. A proxy can expose a narrower set of paths. Local administration uses its own loopback listener and credential. The per-user data directory, service registry, pairing material, and APNs and Gitea settings belong outside source control.
+The owner-only `widget-read-access.json` lists the feeds that can be read without a pairing token. To expose all four reads to the authorized private widget audience, add the following allowlist on the hub and configure the private proxy to forward each intended path. To require pairing for a specific read, leave its name out of the allowlist.
+
+```json
+{"withoutToken":["widgets","device-widgets","usage","gitea-issues"]}
+```
+
+A proxy can expose a narrower set of paths. The read policy covers GET and HEAD. The dedicated Sonos playback route has its own configuration. Local administration uses its own loopback listener and credential. The per-user data directory, service registry, pairing material, and APNs and Gitea settings belong outside source control.
 
 ## Troubleshoot from the source to the client
 

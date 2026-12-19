@@ -28,7 +28,15 @@ In protocol 1 these reads also support `HEAD` where the path is published. The o
 
 ## Playback commands
 
-The read path is `GET /wokintosh/v1/device-widgets`. The command path is **`POST /wokintosh/v1/music-actions`**, with `Content-Type: application/json`. Computer playback uses pairing and requires control enabled on the source and publisher. For Sonos, verify that the installed hub supports it, the source has playback enabled, and the selected access path is paired or explicitly configured for token-free Sonos playback.
+The read path is `GET /wokintosh/v1/device-widgets`. The command path is **`POST /wokintosh/v1/music-actions`**, with `Content-Type: application/json`. Pick the playback origin and credential from the selected source and the deployment's configuration.
+
+| Selected source and route | Credential |
+| --- | --- |
+| `sonos:` group on a dedicated private widget origin configured for Sonos playback | Omit the `Authorization` header, including when FleetBridge runs on a Mac |
+| `sonos:` group on the paired publisher's playback route | Use that publisher's bearer pairing token |
+| Mac or Linux computer player on the paired publisher's playback route | Use that publisher's bearer pairing token |
+
+Sonos requires an enabled source and controls on a compatible build. Computer playback requires controls on the source and publisher. When the widget origin publishes both token-free paths, keep that same origin for reads and Sonos commands.
 
 Select the matching `music[]` row first. Use its current `hostID` and `controlID` together and take `publisherID` from the same feed. If that row has no `controlID`, display its state and leave controls disabled. Supported actions are `play`, `pause`, `next`, and `previous`.
 
@@ -67,7 +75,7 @@ When supported and confirmed, `includeObservation: true` returns a Device Widget
 | Status | What to check |
 | --- | --- |
 | `400` | JSON body, command shape, media type, and method |
-| `401` | Pairing and origin. A POST to the read path can also return 401 |
+| `401` | Record the actual method and resolved URL. A POST to the Device Widget read path or the paired playback origin can produce this response. Keep a token-free Sonos widget on the dedicated playback route |
 | `403` | Publisher/source opt-in, published selection, and eligibility for the access path |
 | `404` | Exact path, deployment version, and private proxy mount |
 | `409` | Refresh the source and rebuild the command with current IDs |
