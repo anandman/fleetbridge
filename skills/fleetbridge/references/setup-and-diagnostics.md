@@ -56,3 +56,8 @@ For authorized local integrations, the [service client](https://github.com/anand
 | Local Agent controls | `POST /v1/agent-actions` with the local view and command |
 
 Use explicit authorization before rotating keys, modifying configuration or migration state, installing hooks, changing source consent, or sending a control. Refer to the model and client implementation at the target version for the local request body.
+
+
+### System history on a collector
+
+The collector's `snapshot --json` command still returns the current `system` reading. History-capable collectors also keep a bounded local journal as snapshots run. To inspect that machine's recorded readings locally, run `wokintosh-agent system-history --json --range 24h`. The optional ranges are `1h`, `24h`, and `7d`. The hub imports the local journal for published machines and also records current observations from older collectors. See [Published API](published-api.md#current-system-and-system-history) for the separate HTTPS routes. Unobserved periods remain gaps.
